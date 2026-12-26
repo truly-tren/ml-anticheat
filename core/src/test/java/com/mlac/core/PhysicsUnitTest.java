@@ -113,4 +113,23 @@ class PhysicsUnitTest {
             assertFalse(act.setback());
         }
     }
+
+    @Test
+    void reachRespectsSpearAttackRangeAndVelocityLaunchMargin() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+
+        // Standard sword/mace still flags > 4.10
+        assertNotNull(ps.checkReach(cfg, 4.15f, 2f, 1_000L, 3.0f));
+
+        // Spear with AttackRange (e.g. 4.625) must NOT flag at 4.12 or 5.20
+        assertNull(ps.checkReach(cfg, 4.12f, 2f, 5_000L, 4.625f));
+        assertNull(ps.checkReach(cfg, 5.20f, 2f, 6_000L, 4.625f));
+        assertNotNull(ps.checkReach(cfg, 6.20f, 2f, 7_000L, 4.625f));
+
+        // During active Spear Lunge / Wind Charge launch, 4.12 with mace must NOT flag
+        ps.grantVelocityGrace(30);
+        assertNull(ps.checkReach(cfg, 4.12f, 2f, 12_000L, 3.0f));
+        assertNotNull(ps.checkReach(cfg, 5.10f, 2f, 13_000L, 3.0f));
+    }
 }

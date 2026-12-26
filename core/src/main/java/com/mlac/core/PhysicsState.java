@@ -287,8 +287,21 @@ public final class PhysicsState {
     }
 
     public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, long nowMs) {
+        return checkReach(cfg, eyeToBoxDist, pingMs, nowMs, 3.0f);
+    }
+
+    /**
+     * Checks combat reach relative to the player's true allowed base reach
+     * (vanilla default 3.0, or higher for MC 26.4.1 spears via DataComponents.ATTACK_RANGE
+     * and Attributes.ENTITY_INTERACTION_RANGE). Adds a small margin during active velocity launches
+     * (Spear Lunge / Wind Charge / TNT / Crystals) so 1-tick relative motion never false-flags.
+     */
+    public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, long nowMs, float allowedBaseReach) {
         if (!cfg.enabled || !cfg.reachEnabled) return null;
-        float limit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
+        float baseLimit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
+        float extra = Math.max(0f, allowedBaseReach - 3.0f);
+        float launchMargin = knockbackGraceTicks > 0 ? 0.65f : 0f;
+        float limit = baseLimit + extra + launchMargin;
         if (eyeToBoxDist > limit && (nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
             lastReachAlertMs = nowMs;
             return "REACH (" + round2(eyeToBoxDist) + "b > " + round2(limit) + "b)";

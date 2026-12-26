@@ -65,4 +65,33 @@ class CoreUnitTest {
         assertTrue(onGridErr < 0.08f, "Expected low GCD error on-grid, got " + onGridErr);
         assertTrue(offGridErr > 0.25f, "Expected elevated GCD error off-grid, got " + offGridErr);
     }
+
+    @Test
+    void velocityLaunchSuppressesMlSubmissionUntilWindowClears() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "Lunger", cfg);
+        st.onTeleportOrReset(0, 64, 0, 0, 0, 0);
+
+        // Fill window with normal ticks
+        for (int t = 1; t <= 64; t++) {
+            st.onMovePacket(t * 0.2, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            st.flushTick(t * 0.2, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 5f, 5f, 10);
+        }
+
+        // Simulate Spear Lunge / Wind Charge / Explosion launch
+        st.markLungeSpearHeld(1_000L);
+        assertTrue(st.recentlyHeldLungeSpear(1_200L, 400L));
+        assertFalse(st.recentlyHeldLungeSpear(2_000L, 400L));
+
+        st.onVelocityLaunch(32, 70);
+        assertTrue(st.isMlSuppressed());
+        for (int t = 65; t < 135; t++) {
+            st.onMovePacket(t * 0.9, 66, 0, true, 0, 0, true, false, false, t * 50_000_000L);
+            assertFalse(
+                st.flushTick(t * 0.9, 66, 0, 0, 0, false, false, false, false, false, false, false, 1.0f, 0f, 5f, 5f, 10),
+                "ML submission must stay suppressed during launch window at tick " + t
+            );
+        }
+        assertFalse(st.isMlSuppressed());
+    }
 }

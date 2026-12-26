@@ -32,6 +32,8 @@ import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -55,6 +57,11 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.AttackRange;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
@@ -342,13 +349,13 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             PlayerTelemetryState st = engine.get(sp.getUUID());
                             if (st != null) {
                                 if (msg instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
-                                    st.getPhysics().grantVelocityGrace(28);
+                                    st.onVelocityLaunch(28, 70);
                                     if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_000L, System.currentTimeMillis());
                                 } else if (msg instanceof ClientboundExplodePacket exp) {
                                     Vec3 c = exp.center();
                                     double r = exp.radius() * 2.0 + 8.0;
                                     if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
-                                        st.getPhysics().grantVelocityGrace(30);
+                                        st.onVelocityLaunch(30, 70);
                                         if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_500L, System.currentTimeMillis());
                                     }
                                 }
@@ -376,9 +383,18 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             );
         } else if (msg instanceof ServerboundSetCarriedItemPacket sci) {
             st.onSlotSwitch();
+            int slot = sci.getSlot();
             float ping = sp.connection.latency();
             float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
-            String swapAlert = st.getAttributeSwapDetector().onSlotChange(sci.getSlot(), nowNs, ping, mspt);
+            long swapNowMs = System.currentTimeMillis();
+            if (slot >= 0 && slot < 9) {
+                sp.level().getServer().execute(() -> {
+                    if (isLungeSpear(sp.getInventory().getItem(slot), sp.level())) {
+                        st.markLungeSpearHeld(swapNowMs);
+                    }
+                });
+            }
+            String swapAlert = st.getAttributeSwapDetector().onSlotChange(slot, nowNs, ping, mspt);
             if (swapAlert != null) {
                 sp.level().getServer().execute(() -> {
                     emitPhysicsAlert(sp.getGameProfile().name(), swapAlert, ping, mspt);
@@ -410,7 +426,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     st.onAttack(dist, ang);
                     float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
                     float ping = sp.connection.latency();
-                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, System.currentTimeMillis());
+                    float allowedReach = allowedBaseReach(sp);
+                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, System.currentTimeMillis(), allowedReach);
                     if (reachAlert != null) {
                         float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
                         emitPhysicsAlert(sp.getGameProfile().name(), reachAlert, ping, mspt);
@@ -482,6 +499,17 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 });
             } else if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
                 sp.level().getServer().execute(st::onAbortBreak);
+            } else if (action == ServerboundPlayerActionPacket.Action.STAB) {
+                long stabNowMs = System.currentTimeMillis();
+                sp.level().getServer().execute(() -> {
+                    if (hasLungeSpear(sp) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
+                        st.markLungeSpearHeld(stabNowMs);
+                        st.onVelocityLaunch(32, 70);
+                        if (autoBanEngine != null) {
+                            autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_500L, stabNowMs);
+                        }
+                    }
+                });
             }
         }
     }
@@ -525,6 +553,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             float speedMod = TargetMath.speedModifier(speedAmp, slowAmp, sp.isSprinting(), dolphin);
             float jumpMod = jumpAmp >= 0 ? (jumpAmp + 1f) : 0f;
             float pingMs = sp.connection.latency();
+
+            if (hasLungeSpear(sp)) {
+                st.markLungeSpearHeld(System.currentTimeMillis());
+            }
 
             if (inSpecialBlock || onBounceOrSticky) {
                 st.getPhysics().grantGrace(18);
@@ -705,6 +737,31 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             ));
             trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
         }
+    }
+
+    private static float allowedBaseReach(ServerPlayer sp) {
+        double reach = Math.max(3.0, sp.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE));
+        AttackRange ar = sp.getMainHandItem().get(DataComponents.ATTACK_RANGE);
+        if (ar != null) {
+            reach = Math.max(reach, ar.effectiveMaxRange(sp) + ar.hitboxMargin());
+        }
+        return (float) reach;
+    }
+
+    private static boolean hasLungeSpear(ServerPlayer sp) {
+        ServerLevel level = sp.level();
+        return isLungeSpear(sp.getMainHandItem(), level) || isLungeSpear(sp.getOffhandItem(), level);
+    }
+
+    private static boolean isLungeSpear(ItemStack stack, ServerLevel level) {
+        if (stack == null || stack.isEmpty() || !stack.has(DataComponents.PIERCING_WEAPON)) {
+            return false;
+        }
+        var lunge = level.registryAccess()
+            .lookupOrThrow(Registries.ENCHANTMENT)
+            .get(Enchantments.LUNGE)
+            .orElse(null);
+        return lunge != null && EnchantmentHelper.getItemEnchantmentLevel(lunge, stack) > 0;
     }
 
     private static int ampOf(MobEffectInstance inst) {

@@ -9,6 +9,8 @@ import com.mlac.core.TargetMath;
 import com.mlac.fabric.MlAntiCheatFabric;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
@@ -21,6 +23,11 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.AttackRange;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
@@ -79,7 +86,8 @@ public abstract class ServerGamePacketListenerImplMixin {
             st.onAttack(dist, ang);
             float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
             float ping = player.connection.latency();
-            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, System.currentTimeMillis());
+            float allowedReach = mlac$allowedBaseReach(player);
+            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, System.currentTimeMillis(), allowedReach);
             if (reachAlert != null) {
                 float mspt = player.level().getServer().getCurrentSmoothedTickTime();
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reachAlert, ping, mspt);
@@ -153,6 +161,15 @@ public abstract class ServerGamePacketListenerImplMixin {
             }
         } else if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
             st.onAbortBreak();
+        } else if (action == ServerboundPlayerActionPacket.Action.STAB) {
+            long stabNowMs = System.currentTimeMillis();
+            if (mlac$hasLungeSpear(player) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
+                st.markLungeSpearHeld(stabNowMs);
+                st.onVelocityLaunch(32, 70);
+                if (MlAntiCheatFabric.getAutoBanEngine() != null) {
+                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 2_500L, stabNowMs);
+                }
+            }
         }
     }
 
@@ -171,9 +188,13 @@ public abstract class ServerGamePacketListenerImplMixin {
         if (engine == null) return;
         PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
         st.onSlotSwitch();
+        int slot = packet.getSlot();
+        if (slot >= 0 && slot < 9 && mlac$isLungeSpear(player.getInventory().getItem(slot), player.level())) {
+            st.markLungeSpearHeld(System.currentTimeMillis());
+        }
         float ping = player.connection.latency();
         float mspt = player.level().getServer().getCurrentSmoothedTickTime();
-        String swapAlert = st.getAttributeSwapDetector().onSlotChange(packet.getSlot(), System.nanoTime(), ping, mspt);
+        String swapAlert = st.getAttributeSwapDetector().onSlotChange(slot, System.nanoTime(), ping, mspt);
         if (swapAlert != null) {
             MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), swapAlert, ping, mspt);
             MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.ATTRIBUTE_SWAP, swapAlert, ping, mspt);
@@ -192,6 +213,31 @@ public abstract class ServerGamePacketListenerImplMixin {
         if (MlAntiCheatFabric.getAutoBanEngine() != null) {
             MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 2_000L, System.currentTimeMillis());
         }
+    }
+
+    private static float mlac$allowedBaseReach(ServerPlayer sp) {
+        double reach = Math.max(3.0, sp.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE));
+        AttackRange ar = sp.getMainHandItem().get(DataComponents.ATTACK_RANGE);
+        if (ar != null) {
+            reach = Math.max(reach, ar.effectiveMaxRange(sp) + ar.hitboxMargin());
+        }
+        return (float) reach;
+    }
+
+    private static boolean mlac$hasLungeSpear(ServerPlayer sp) {
+        ServerLevel level = sp.level();
+        return mlac$isLungeSpear(sp.getMainHandItem(), level) || mlac$isLungeSpear(sp.getOffhandItem(), level);
+    }
+
+    private static boolean mlac$isLungeSpear(ItemStack stack, ServerLevel level) {
+        if (stack == null || stack.isEmpty() || !stack.has(DataComponents.PIERCING_WEAPON)) {
+            return false;
+        }
+        var lunge = level.registryAccess()
+            .lookupOrThrow(Registries.ENCHANTMENT)
+            .get(Enchantments.LUNGE)
+            .orElse(null);
+        return lunge != null && EnchantmentHelper.getItemEnchantmentLevel(lunge, stack) > 0;
     }
 
     private static MiningBehaviorTracker.BlockClass mlac$classifyBlock(BlockState bs) {

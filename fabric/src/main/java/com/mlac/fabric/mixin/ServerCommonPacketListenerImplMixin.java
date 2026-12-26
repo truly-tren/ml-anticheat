@@ -33,7 +33,7 @@ public abstract class ServerCommonPacketListenerImplMixin {
         if (packet instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
             PlayerTelemetryState st = engine.get(sp.getUUID());
             if (st != null) {
-                st.getPhysics().grantVelocityGrace(28);
+                st.onVelocityLaunch(28, 70);
             }
             if (MlAntiCheatFabric.getAutoBanEngine() != null) {
                 MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 2_000L, System.currentTimeMillis());
@@ -44,7 +44,7 @@ public abstract class ServerCommonPacketListenerImplMixin {
             if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
                 PlayerTelemetryState st = engine.get(sp.getUUID());
                 if (st != null) {
-                    st.getPhysics().grantVelocityGrace(30);
+                    st.onVelocityLaunch(30, 70);
                 }
                 if (MlAntiCheatFabric.getAutoBanEngine() != null) {
                     MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 2_500L, System.currentTimeMillis());

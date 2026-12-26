@@ -64,6 +64,9 @@ public final class PlayerTelemetryState {
 
     // Recording label override ("legit" or "cheat", null = disabled)
     private volatile String recordLabel = null;
+    // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Charge, TNT, Crystals)
+    private int mlVelocitySuppressTicks = 0;
+    private long lastLungeSpearMs = -1_000_000L;
 
     // Scorer, deterministic physics, and specialist trackers (v1.5)
     private final WindowScorer scorer;
@@ -333,6 +336,10 @@ public final class PlayerTelemetryState {
         }
         ticksSinceEval++;
 
+        if (mlVelocitySuppressTicks > 0) {
+            mlVelocitySuppressTicks--;
+            return false;
+        }
         if (filledRows >= FeatureSchema.WINDOW_SIZE && ticksSinceEval >= Math.max(1, evalStride)) {
             ticksSinceEval = 0;
             return true;
@@ -379,5 +386,27 @@ public final class PlayerTelemetryState {
     public synchronized void grantGraceTicks(int ticks) {
         graceTicksRemaining = Math.max(graceTicksRemaining, ticks);
         physics.grantGrace(ticks);
+    }
+
+    /**
+     * Marks a real velocity launch (Spear Lunge, Wind Charge, TNT, End Crystal, Knockback).
+     * Grants physics grace and suppresses ML window evaluation until the launch clears the 64-tick window.
+     */
+    public synchronized void onVelocityLaunch(int physicsGraceTicks, int mlSuppressTicks) {
+        physics.grantVelocityGrace(physicsGraceTicks);
+        mlVelocitySuppressTicks = Math.max(mlVelocitySuppressTicks, mlSuppressTicks);
+        ticksSinceEval = 0;
+    }
+
+    public synchronized void markLungeSpearHeld(long nowMs) {
+        lastLungeSpearMs = Math.max(lastLungeSpearMs, nowMs);
+    }
+
+    public synchronized boolean recentlyHeldLungeSpear(long nowMs, long windowMs) {
+        return lastLungeSpearMs > 0L && (nowMs - lastLungeSpearMs) <= windowMs;
+    }
+
+    public synchronized boolean isMlSuppressed() {
+        return mlVelocitySuppressTicks > 0;
     }
 }
