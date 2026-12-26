@@ -200,6 +200,55 @@ public final class MlAntiCheatFabric implements ModInitializer {
                                     }
                                     return setRecording(ctx.getSource(), target, second);
                                 }))))
+                    .then(Commands.literal("pardon")
+                        .then(Commands.argument("target", StringArgument.word())
+                            .suggests((c, b) -> {
+                                MinecraftServer srv = c.getSource().getServer();
+                                for (String name : srv.getPlayerList().getBans().getUserList()) {
+                                    b.suggest(name);
+                                }
+                                return b.buildFuture();
+                            })
+                            .executes(ctx -> {
+                                String raw = StringArgument.getString(ctx, "target");
+                                MinecraftServer srv = ctx.getSource().getServer();
+                                var bans = srv.getPlayerList().getBans();
+                                java.util.List<NameAndId> matched = new java.util.ArrayList<>();
+                                UUID parsedId = null;
+                                try {
+                                    parsedId = UUID.fromString(raw);
+                                } catch (IllegalArgumentException ignored) {}
+                                for (var entry : bans.getEntries()) {
+                                    NameAndId user = entry.getUser();
+                                    if (user == null) continue;
+                                    if ((parsedId != null && parsedId.equals(user.id()))
+                                        || (user.name() != null && user.name().equalsIgnoreCase(raw))) {
+                                        matched.add(user);
+                                    }
+                                }
+                                if (matched.isEmpty()) {
+                                    UUID fallbackId = resolvePlayerId(srv, raw);
+                                    boolean cleared = fallbackId != null && clearAllPlayerData(fallbackId);
+                                    if (cleared) {
+                                        ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Player was not in banned-players.json, but cleared anti-cheat data for " + raw + " (" + fallbackId + ")."), false);
+                                        return Command.SINGLE_SUCCESS;
+                                    }
+                                    ctx.getSource().sendFailure(Component.literal("[MLAC] No ban entry found matching '" + raw + "' (try their UUID from banned-players.json)."));
+                                    return 0;
+                                }
+                                for (NameAndId user : matched) {
+                                    bans.remove(user);
+                                    clearAllPlayerData(user.id());
+                                }
+                                try {
+                                    bans.save();
+                                } catch (IOException ignored) {}
+                                String summary = matched.stream()
+                                    .map(u -> u.name() + " (" + u.id() + ")")
+                                    .collect(java.util.stream.Collectors.joining(", "));
+                                ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Unbanned and cleared all anti-cheat state for: " + summary), false);
+                                return Command.SINGLE_SUCCESS;
+                            })))
                     .then(Commands.literal("clear")
                         .then(Commands.argument("target", StringArgument.word())
                             .executes(ctx -> {
@@ -209,9 +258,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
                                     ctx.getSource().sendFailure(Component.literal("[MLAC] Could not resolve player or UUID: " + raw));
                                     return 0;
                                 }
-                                if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.clearPlayer(id);
-                                if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
-                                if (ENGINE != null) ENGINE.remove(id);
+                                clearAllPlayerData(id);
                                 ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Cleared all anti-cheat state and evidence for " + raw + " (" + id + ")."), false);
                                 return Command.SINGLE_SUCCESS;
                             })))
@@ -456,6 +503,13 @@ public final class MlAntiCheatFabric implements ModInitializer {
             ));
             trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
         }
+    }
+
+    private static boolean clearAllPlayerData(UUID id) {
+        boolean cleared = AUTO_BAN_ENGINE != null && AUTO_BAN_ENGINE.clearPlayer(id);
+        if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
+        if (ENGINE != null) ENGINE.remove(id);
+        return cleared;
     }
 
     private static UUID resolvePlayerId(MinecraftServer srv, String raw) {

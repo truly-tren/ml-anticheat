@@ -184,6 +184,55 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                                     }
                                     return setRecording(ctx.getSource().getSender(), target, second);
                                 }))))
+                    .then(Commands.literal("pardon")
+                        .then(Commands.argument("target", StringArgumentType.word())
+                            .suggests((c, b) -> {
+                                MinecraftServer srv = ((CraftServer) Bukkit.getServer()).getServer();
+                                for (String name : srv.getPlayerList().getBans().getUserList()) {
+                                    b.suggest(name);
+                                }
+                                return b.buildFuture();
+                            })
+                            .executes(ctx -> {
+                                String raw = StringArgumentType.getString(ctx, "target");
+                                MinecraftServer srv = ((CraftServer) Bukkit.getServer()).getServer();
+                                var bans = srv.getPlayerList().getBans();
+                                java.util.List<NameAndId> matched = new java.util.ArrayList<>();
+                                UUID parsedId = null;
+                                try {
+                                    parsedId = UUID.fromString(raw);
+                                } catch (IllegalArgumentException ignored) {}
+                                for (var entry : bans.getEntries()) {
+                                    NameAndId user = entry.getUser();
+                                    if (user == null) continue;
+                                    if ((parsedId != null && parsedId.equals(user.id()))
+                                        || (user.name() != null && user.name().equalsIgnoreCase(raw))) {
+                                        matched.add(user);
+                                    }
+                                }
+                                if (matched.isEmpty()) {
+                                    UUID fallbackId = resolvePlayerId(raw);
+                                    boolean cleared = fallbackId != null && clearAllPlayerData(fallbackId);
+                                    if (cleared) {
+                                        ctx.getSource().getSender().sendMessage(Component.text("[MLAC] Player was not in banned-players.json, but cleared anti-cheat data for " + raw + " (" + fallbackId + ").", NamedTextColor.YELLOW));
+                                        return Command.SINGLE_SUCCESS;
+                                    }
+                                    ctx.getSource().getSender().sendMessage(Component.text("[MLAC] No ban entry found matching '" + raw + "' (try their UUID from banned-players.json).", NamedTextColor.RED));
+                                    return 0;
+                                }
+                                for (NameAndId user : matched) {
+                                    bans.remove(user);
+                                    clearAllPlayerData(user.id());
+                                }
+                                try {
+                                    bans.save();
+                                } catch (java.io.IOException ignored) {}
+                                String summary = matched.stream()
+                                    .map(u -> u.name() + " (" + u.id() + ")")
+                                    .collect(java.util.stream.Collectors.joining(", "));
+                                ctx.getSource().getSender().sendMessage(Component.text("[MLAC] Unbanned and cleared all anti-cheat state for: " + summary, NamedTextColor.GREEN));
+                                return Command.SINGLE_SUCCESS;
+                            })))
                     .then(Commands.literal("clear")
                         .then(Commands.argument("target", StringArgumentType.word())
                             .executes(ctx -> {
@@ -812,10 +861,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         return offline != null ? offline.getUniqueId() : null;
     }
 
-    private void clearAllPlayerData(UUID id) {
-        if (autoBanEngine != null) autoBanEngine.clearPlayer(id);
+    private boolean clearAllPlayerData(UUID id) {
+        boolean cleared = autoBanEngine != null && autoBanEngine.clearPlayer(id);
         if (antiEsp != null) antiEsp.removePlayer(id);
         if (engine != null) engine.remove(id);
+        return cleared;
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

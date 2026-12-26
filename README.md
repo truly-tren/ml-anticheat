@@ -56,10 +56,10 @@ From the repository root:
 # Run core unit tests (including ONNX vs PureJava parity check)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.7.0.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.7.1.jar
 gradle :paper:build
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.7.0.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.7.1.jar
 gradle :fabric:build
 ```
 
@@ -73,6 +73,7 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 | --- | --- |
 | `/mlac alerts` | Toggle in-game anti-cheat alerts for yourself (console always receives alerts). |
 | `/mlac status` | Show inference backend, tracked players, total inferences, dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
+| `/mlac pardon <player\|uuid>` | Unban directly from `banned-players.json` (by exact UUID or case-insensitive name, avoiding offline/hybrid UUID mismatches) and clear all anti-cheat state/evidence. |
 | `/mlac clear <player\|uuid>` | Unconditionally clear all anti-cheat state, pending wave bans, and persisted evidence for a player. |
 | `/mlac record [player] <legit\|cheat\|stop>` | Record live 64-tick telemetry windows to `recordings/<label>.jsonl` for retraining. |
 
