@@ -3,6 +3,8 @@ package com.mlac.paper;
 import com.mlac.core.AlertEvent;
 import com.mlac.core.AntiEspState;
 import com.mlac.core.AsyncAntiCheatEngine;
+import com.mlac.core.AutoBanConfig;
+import com.mlac.core.AutoBanEngine;
 import com.mlac.core.HoneypotEspTrap;
 import com.mlac.core.HoneypotOreTrap;
 import com.mlac.core.InferenceEngine;
@@ -46,6 +48,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.server.players.NameAndId;
+import net.minecraft.server.players.UserBanListEntry;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
@@ -85,6 +89,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private AsyncAntiCheatEngine engine;
     private ScoringConfig scoringConfig;
     private PhysicsConfig physicsConfig;
+    private AutoBanConfig autoBanConfig;
+    private AutoBanEngine autoBanEngine;
     private AntiEspState antiEsp;
     private int antiEspTickCounter = 0;
     private final Set<UUID> alertSubscribers = ConcurrentHashMap.newKeySet();
@@ -94,7 +100,15 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         saveDefaultConfig();
         this.scoringConfig = loadConfig();
         this.physicsConfig = loadPhysicsConfig();
+        this.autoBanConfig = loadAutoBanConfig();
         this.antiEsp = loadAntiEspConfig();
+
+        this.autoBanEngine = new AutoBanEngine(
+            autoBanConfig,
+            getDataFolder().toPath(),
+            msg -> getLogger().warning(msg),
+            this::executePermanentBan
+        );
 
         InferenceEngine model = ModelLoader.load(
             getDataFolder().toPath(),
@@ -170,17 +184,34 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                                     }
                                     return setRecording(ctx.getSource().getSender(), target, second);
                                 }))))
+                    .then(Commands.literal("clear")
+                        .then(Commands.argument("target", StringArgumentType.word())
+                            .executes(ctx -> {
+                                String raw = StringArgumentType.getString(ctx, "target");
+                                UUID id = resolvePlayerId(raw);
+                                if (id == null) {
+                                    ctx.getSource().getSender().sendMessage(Component.text("[MLAC] Could not resolve player or UUID: " + raw, NamedTextColor.RED));
+                                    return 0;
+                                }
+                                clearAllPlayerData(id);
+                                ctx.getSource().getSender().sendMessage(Component.text("[MLAC] Cleared all anti-cheat state and evidence for " + raw + " (" + id + ").", NamedTextColor.GREEN));
+                                return Command.SINGLE_SUCCESS;
+                            })))
                     .then(Commands.literal("status").executes(ctx -> {
                         AsyncAntiCheatEngine.StatusSnapshot s = engine.status();
                         MinecraftServer srv = ((CraftServer) Bukkit.getServer()).getServer();
                         float mspt = srv.getCurrentSmoothedTickTime();
+                        AutoBanEngine.StatusSnapshot ab = autoBanEngine.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s",
+                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
                             s.backend(), s.trackedPlayers(), s.inferencesRun(), s.droppedWindows(),
                             s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.queueDepth(),
                             mspt, antiEsp.totalHiddenPairs(),
-                            scoringConfig.isPunishEnabled() ? "PUNISH(" + scoringConfig.punishmentAction + ")" : "ALERT-ONLY"
+                            scoringConfig.isPunishEnabled() ? scoringConfig.punishmentAction : "ALERT-ONLY",
+                            ab.enabled() ? ab.mode() : "OFF",
+                            ab.totalBansTriggered(), ab.totalBansExecuted(), ab.totalSuppressedBySafety(),
+                            ab.pendingWaveBans(), ab.circuitBreakerTripped() ? "TRIPPED" : "OK"
                         );
                         ctx.getSource().getSender().sendMessage(Component.text(msg, NamedTextColor.AQUA));
                         return Command.SINGLE_SUCCESS;
@@ -191,7 +222,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         });
 
         getLogger().info("MLAntiCheat enabled (backend=" + model.backendName()
-            + ", mode=" + (scoringConfig.isPunishEnabled() ? scoringConfig.punishmentAction : "ALERT-ONLY") + ")");
+            + ", mode=" + (scoringConfig.isPunishEnabled() ? scoringConfig.punishmentAction : "ALERT-ONLY")
+            + ", autoban=" + (autoBanConfig.enabled ? autoBanConfig.resolvedMode() : "OFF") + ")");
     }
 
     @Override
@@ -262,11 +294,13 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             if (st != null) {
                                 if (msg instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
                                     st.getPhysics().grantVelocityGrace(28);
+                                    if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_000L, System.currentTimeMillis());
                                 } else if (msg instanceof ClientboundExplodePacket exp) {
                                     Vec3 c = exp.center();
                                     double r = exp.radius() * 2.0 + 8.0;
                                     if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
                                         st.getPhysics().grantVelocityGrace(30);
+                                        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_500L, System.currentTimeMillis());
                                     }
                                 }
                             }
@@ -301,7 +335,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 String espHit = st.getHoneypotEspTrap().onAttack(entityId);
                 if (espHit != null) {
                     sp.connection.send(new ClientboundRemoveEntitiesPacket(entityId));
-                    emitPhysicsAlert(sp.getGameProfile().name(), espHit, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
+                    float ping = sp.connection.latency();
+                    float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                    emitPhysicsAlert(sp.getGameProfile().name(), espHit, ping, mspt);
+                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
                     return;
                 }
                 Entity target = sp.level().getEntity(entityId);
@@ -313,9 +350,12 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     float ang = TargetMath.angleDeltaDegrees(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot(), center.x, center.y, center.z);
                     st.onAttack(dist, ang);
                     float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
-                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, sp.connection.latency(), System.currentTimeMillis());
+                    float ping = sp.connection.latency();
+                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, System.currentTimeMillis());
                     if (reachAlert != null) {
-                        emitPhysicsAlert(sp.getGameProfile().name(), reachAlert, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
+                        float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                        emitPhysicsAlert(sp.getGameProfile().name(), reachAlert, ping, mspt);
+                        recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, reachAlert, ping, mspt);
                     }
                 } else {
                     st.onAttack(0f, 0f);
@@ -339,7 +379,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         sp.connection.send(new ClientboundBlockUpdatePacket(restorePos, level.getBlockState(restorePos)));
                     }
                     if (reaction.alertDetail() != null) {
-                        emitPhysicsAlert(sp.getGameProfile().name(), reaction.alertDetail(), sp.connection.latency(), level.getServer().getCurrentSmoothedTickTime());
+                        float ping = sp.connection.latency();
+                        float mspt = level.getServer().getCurrentSmoothedTickTime();
+                        emitPhysicsAlert(sp.getGameProfile().name(), reaction.alertDetail(), ping, mspt);
+                        recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
                     }
 
                     // Record block class & exposure at START for X-Ray hidden-vein specialist
@@ -350,7 +393,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             bcls, pos.getX(), pos.getY(), pos.getZ(), hidden, nowMs
                         );
                         if (xrayAlert != null) {
-                            emitPhysicsAlert(sp.getGameProfile().name(), xrayAlert, sp.connection.latency(), level.getServer().getCurrentSmoothedTickTime());
+                            float ping = sp.connection.latency();
+                            float mspt = level.getServer().getCurrentSmoothedTickTime();
+                            emitPhysicsAlert(sp.getGameProfile().name(), xrayAlert, ping, mspt);
+                            recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.XRAY_HEURISTIC, xrayAlert, ping, mspt);
                         }
                         if (bcls == MiningBehaviorTracker.BlockClass.STONE_FILLER) {
                             maybePlaceHoneypotOre(sp, level, st.getHoneypotTrap(), nowMs);
@@ -368,7 +414,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             System.currentTimeMillis()
                         );
                         if (brkAlert != null) {
-                            emitPhysicsAlert(sp.getGameProfile().name(), brkAlert, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
+                            float ping = sp.connection.latency();
+                            float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                            emitPhysicsAlert(sp.getGameProfile().name(), brkAlert, ping, mspt);
+                            recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, brkAlert, ping, mspt);
                         }
                     }
                 });
@@ -381,6 +430,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private void tickAllPlayers() {
         MinecraftServer srv = ((CraftServer) Bukkit.getServer()).getServer();
         float mspt = srv.getCurrentSmoothedTickTime();
+        long tickNowMs = System.currentTimeMillis();
+        if (autoBanEngine != null) {
+            autoBanEngine.observeServerMspt(mspt, tickNowMs);
+            autoBanEngine.pollDueWaveBans(tickNowMs);
+        }
         int stride = scoringConfig.inferenceStride;
 
         for (Player p : Bukkit.getOnlinePlayers()) {
@@ -415,6 +469,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
 
             if (inSpecialBlock || onBounceOrSticky) {
                 st.getPhysics().grantGrace(18);
+                if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 1_500L, System.currentTimeMillis());
             }
 
             // Deterministic server-verified ground check (defeats NoFall & catches Fly/Hover immediately)
@@ -436,6 +491,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             );
             if (act.alertDetail() != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), act.alertDetail(), pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, act.alertDetail(), pingMs, mspt);
             }
             if (act.enforceFallDistance() > 0.0) {
                 sp.causeFallDamage(act.enforceFallDistance(), 1.0f, level.damageSources().fall());
@@ -454,6 +510,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             );
             if (baritoneAlert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), baritoneAlert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.BARITONE, baritoneAlert, pingMs, mspt);
             }
 
             // Zero-lag Honeypot ESP / KillAura bait entity (strictly behind solid walls)
@@ -568,6 +625,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             String alert = trap.onTickAim(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot());
             if (alert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), alert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_STARE, alert, pingMs, mspt);
             }
             return;
         }
@@ -706,25 +764,75 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         });
     }
 
-    private void handlePunish(AlertEvent ev) {
-        if (!scoringConfig.isPunishEnabled()) return;
+    private void recordBanSignal(UUID playerId, String playerName, AutoBanEngine.SignalType type, String detail, float pingMs, float mspt) {
+        if (autoBanEngine == null) return;
+        int online = Bukkit.getOnlinePlayers().size();
+        autoBanEngine.recordSignal(playerId, playerName, type, detail, pingMs, mspt, online, System.currentTimeMillis());
+    }
+
+    private void executePermanentBan(AutoBanEngine.BanDecision dec) {
         Bukkit.getScheduler().runTask(this, () -> {
-            Player target = Bukkit.getPlayer(ev.playerId());
+            MinecraftServer srv = ((CraftServer) Bukkit.getServer()).getServer();
+            String reason = autoBanConfig.banMessage;
+            NameAndId entry = new NameAndId(dec.playerId(), dec.playerName());
+            srv.getPlayerList().getBans().add(new UserBanListEntry(entry, null, "MLAntiCheat", null, reason));
+            getLogger().warning(
+                "[MLAC] [PERMA-BAN] Permanently banned " + dec.playerName()
+                    + " (" + dec.playerId() + ") [" + dec.tier() + "]: " + dec.reason()
+            );
+            Player target = Bukkit.getPlayer(dec.playerId());
             if (target != null && target.isOnline()) {
-                target.kick(Component.text("Disconnected by anti-cheat (anomalous behavior detected).", NamedTextColor.RED));
+                target.kick(Component.text(reason, NamedTextColor.RED));
             }
         });
+    }
+
+    private void handlePunish(AlertEvent ev) {
+        if (!scoringConfig.isPunishEnabled()) return;
+        if (scoringConfig.punishmentAction.equalsIgnoreCase("KICK")) {
+            Bukkit.getScheduler().runTask(this, () -> {
+                Player target = Bukkit.getPlayer(ev.playerId());
+                if (target != null && target.isOnline()) {
+                    target.kick(Component.text("Disconnected by anti-cheat (anomalous behavior detected).", NamedTextColor.RED));
+                }
+            });
+            return;
+        }
+        String detail = String.format(Locale.ROOT, "ML[%s] p=%.2f agg=%.2f buf=%.1f", ev.category(), ev.windowProb(), ev.aggScore(), ev.buffer());
+        recordBanSignal(ev.playerId(), ev.playerName(), AutoBanEngine.SignalType.ML, detail, ev.pingMs(), ev.serverMspt());
+    }
+
+    private UUID resolvePlayerId(String raw) {
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException ignored) {}
+        Player online = Bukkit.getPlayerExact(raw);
+        if (online != null) return online.getUniqueId();
+        org.bukkit.OfflinePlayer offline = Bukkit.getOfflinePlayerIfCached(raw);
+        return offline != null ? offline.getUniqueId() : null;
+    }
+
+    private void clearAllPlayerData(UUID id) {
+        if (autoBanEngine != null) autoBanEngine.clearPlayer(id);
+        if (antiEsp != null) antiEsp.removePlayer(id);
+        if (engine != null) engine.remove(id);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
+        UUID id = p.getUniqueId();
         ServerPlayer sp = ((CraftPlayer) p).getHandle();
         attachPacketTap(sp.connection.connection.channel);
-        PlayerTelemetryState st = engine.getOrCreate(p.getUniqueId(), p.getName());
+        // Guarantee a completely clean slate on join (and purge persisted evidence if unbanned)
+        if (autoBanEngine != null) autoBanEngine.onPlayerJoin(id, p.getName());
+        if (antiEsp != null) antiEsp.removePlayer(id);
+        engine.remove(id);
+        PlayerTelemetryState st = engine.getOrCreate(id, p.getName());
         st.onTeleportOrReset(sp.getX(), sp.getY(), sp.getZ(), sp.getYRot(), sp.getXRot(), 40);
+        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(id, 4_000L, System.currentTimeMillis());
         if (p.hasPermission("mlac.admin")) {
-            alertSubscribers.add(p.getUniqueId());
+            alertSubscribers.add(id);
         }
     }
 
@@ -733,6 +841,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         UUID id = event.getPlayer().getUniqueId();
         alertSubscribers.remove(id);
         if (antiEsp != null) antiEsp.removePlayer(id);
+        if (autoBanEngine != null) autoBanEngine.removePlayer(id);
         engine.remove(id);
     }
 
@@ -745,6 +854,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 event.getTo().getYaw(), event.getTo().getPitch(), 20
             );
         }
+        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(event.getPlayer().getUniqueId(), 2_000L, System.currentTimeMillis());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -756,6 +866,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 event.getRespawnLocation().getYaw(), event.getRespawnLocation().getPitch(), 40
             );
         }
+        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(event.getPlayer().getUniqueId(), 4_000L, System.currentTimeMillis());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -765,6 +876,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             st.grantGraceTicks(30);
             st.getScorer().reset();
         }
+        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(event.getPlayer().getUniqueId(), 3_000L, System.currentTimeMillis());
     }
 
     private ScoringConfig loadConfig() {
@@ -813,6 +925,37 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         pc.alertCooldownMs = getConfig().getLong("physics.alert-cooldown-ms", pc.alertCooldownMs);
         pc.maxMsptGrace = (float) getConfig().getDouble("physics.max-mspt-grace", pc.maxMsptGrace);
         return pc;
+    }
+
+    private AutoBanConfig loadAutoBanConfig() {
+        AutoBanConfig ab = new AutoBanConfig();
+        ab.enabled = getConfig().getBoolean("auto-ban.enabled", ab.enabled);
+        ab.mode = getConfig().getString("auto-ban.mode", ab.mode);
+        ab.maxMspt = (float) getConfig().getDouble("auto-ban.max-mspt", ab.maxMspt);
+        ab.postLagCooldownMs = getConfig().getLong("auto-ban.post-lag-cooldown-ms", ab.postLagCooldownMs);
+        ab.maxPingMs = (float) getConfig().getDouble("auto-ban.max-ping-ms", ab.maxPingMs);
+        ab.circuitBreakerEnabled = getConfig().getBoolean("auto-ban.circuit-breaker-enabled", ab.circuitBreakerEnabled);
+        ab.circuitBreakerWindowMs = getConfig().getLong("auto-ban.circuit-breaker-window-ms", ab.circuitBreakerWindowMs);
+        ab.circuitBreakerMinPlayers = getConfig().getInt("auto-ban.circuit-breaker-min-players", ab.circuitBreakerMinPlayers);
+        ab.circuitBreakerMaxPlayerFraction = getConfig().getDouble("auto-ban.circuit-breaker-max-player-fraction", ab.circuitBreakerMaxPlayerFraction);
+        ab.circuitBreakerFreezeMs = getConfig().getLong("auto-ban.circuit-breaker-freeze-ms", ab.circuitBreakerFreezeMs);
+        ab.honeypotEspAttacksRequired = getConfig().getInt("auto-ban.honeypot-esp-attacks-required", ab.honeypotEspAttacksRequired);
+        ab.honeypotOreHitsRequired = getConfig().getInt("auto-ban.honeypot-ore-hits-required", ab.honeypotOreHitsRequired);
+        ab.physicsViolationsRequired = getConfig().getInt("auto-ban.physics-violations-required", ab.physicsViolationsRequired);
+        ab.physicsSignalCooldownMs = getConfig().getLong("auto-ban.physics-signal-cooldown-ms", ab.physicsSignalCooldownMs);
+        ab.physicsPointsPerEvent = getConfig().getInt("auto-ban.physics-points-per-event", ab.physicsPointsPerEvent);
+        ab.consensusScoreRequired = getConfig().getInt("auto-ban.consensus-score-required", ab.consensusScoreRequired);
+        ab.mlPointsPerEvent = getConfig().getInt("auto-ban.ml-points-per-event", ab.mlPointsPerEvent);
+        ab.mlMaxPoints = getConfig().getInt("auto-ban.ml-max-points", ab.mlMaxPoints);
+        ab.mlSignalCooldownMs = getConfig().getLong("auto-ban.ml-signal-cooldown-ms", ab.mlSignalCooldownMs);
+        ab.specialistPointsPerEvent = getConfig().getInt("auto-ban.specialist-points-per-event", ab.specialistPointsPerEvent);
+        ab.specialistMaxPointsPerSource = getConfig().getInt("auto-ban.specialist-max-points-per-source", ab.specialistMaxPointsPerSource);
+        ab.specialistCooldownMs = getConfig().getLong("auto-ban.specialist-cooldown-ms", ab.specialistCooldownMs);
+        ab.evidenceDecayMs = getConfig().getLong("auto-ban.evidence-decay-ms", ab.evidenceDecayMs);
+        ab.waveMinDelayMs = getConfig().getLong("auto-ban.wave-min-delay-ms", ab.waveMinDelayMs);
+        ab.waveMaxDelayMs = getConfig().getLong("auto-ban.wave-max-delay-ms", ab.waveMaxDelayMs);
+        ab.banMessage = getConfig().getString("auto-ban.ban-message", ab.banMessage);
+        return ab;
     }
 
     private AntiEspState loadAntiEspConfig() {

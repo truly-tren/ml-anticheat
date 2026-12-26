@@ -1,5 +1,5 @@
-# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.1 Hybrid ML + Physics
-# ML model defaults to ALERT-ONLY (punishment-action: NONE).
+# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.6.0 Hybrid ML + Physics + Auto-Ban
+# Standalone ML feeds into AutoBanEngine (punishment-action: AUTOBAN).
 # Deterministic physics checks enforce real fall damage on NoFall spoofs and set back proven Fly/Speed.
 
 inference-stride: 10
@@ -11,8 +11,8 @@ thresholds:
   alert-agg-score: 0.82
   alert-buffer: 2.5
   punish-buffer: 12.0
-  # Options: NONE (alert-only, default) | KICK
-  punishment-action: NONE
+  # Options: NONE | KICK | AUTOBAN (routes ML into AutoBanEngine)
+  punishment-action: AUTOBAN
 
 safety:
   # Pause violation growth when smoothed server MSPT exceeds this value
@@ -68,3 +68,40 @@ anti-esp:
   hide-confirm-streak: 2
   # Hard raycast cap per update so 200+ clustered players never spike MSPT
   max-raycasts-per-update: 192
+
+auto-ban:
+  enabled: true
+  # Modes: BAN (immediate permanent ban) | WAVE (delayed permanent ban) | SHADOW (log evidence only)
+  mode: BAN
+  # Global fail-closed server lag gate (also freezes for post-lag-cooldown-ms AFTER recovery)
+  max-mspt: 65.0
+  post-lag-cooldown-ms: 10000
+  # Per-player ping stability gate
+  max-ping-ms: 250.0
+  # Server-wide anomaly circuit breaker (prevents mass false bans on bugs/plugin conflicts)
+  circuit-breaker-enabled: true
+  circuit-breaker-window-ms: 60000
+  circuit-breaker-min-players: 5
+  circuit-breaker-max-player-fraction: 0.02
+  circuit-breaker-freeze-ms: 1800000
+  # Tier 1: Honeypot proof (permanent ban)
+  honeypot-esp-attacks-required: 2
+  honeypot-ore-hits-required: 2
+  # Tier 2: Sustained deterministic physics violations
+  physics-violations-required: 6
+  physics-signal-cooldown-ms: 4000
+  physics-points-per-event: 25
+  # Tier 3: Multi-signal consensus (ML alone and each specialist alone are capped < 100)
+  consensus-score-required: 100
+  ml-points-per-event: 50
+  ml-max-points: 50
+  ml-signal-cooldown-ms: 10000
+  specialist-points-per-event: 35
+  specialist-max-points-per-source: 50
+  specialist-cooldown-ms: 15000
+  # Clear stale evidence after inactivity
+  evidence-decay-ms: 900000
+  # Random delay window used only when mode = WAVE
+  wave-min-delay-ms: 600000
+  wave-max-delay-ms: 2700000
+  ban-message: "Permanently banned by anti-cheat (verified cheating)."

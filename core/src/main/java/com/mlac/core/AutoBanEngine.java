@@ -1,0 +1,618 @@
+package com.mlac.core;
+
+import com.google.gson.Gson;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+
+/**
+ * Evidence-tiered permanent Auto-Ban Engine with fail-closed safety gates:
+ * <ul>
+ *   <li>Server lag + post-lag cooldown freeze (no ban points while or right after MSPT spikes)</li>
+ *   <li>Per-player ping & grace-window gate</li>
+ *   <li>Server-wide anomaly circuit breaker (freezes auto-bans if too many players trigger at once)</li>
+ *   <li>Multi-signal consensus (ML alone and each specialist alone are capped below ban threshold)</li>
+ *   <li>One-shot punishment latch per player (never double-fires)</li>
+ *   <li>Immutable JSONL evidence record written on every decision (BAN, WAVE, or SHADOW)</li>
+ * </ul>
+ */
+public final class AutoBanEngine {
+    public enum SignalType {
+        HONEYPOT_ESP_ATTACK,
+        HONEYPOT_ORE_HIT,
+        HONEYPOT_ESP_STARE,
+        PHYSICS,
+        ML,
+        BARITONE,
+        XRAY_HEURISTIC
+    }
+
+    public record EvidenceEntry(
+        SignalType type,
+        String detail,
+        float pingMs,
+        float serverMspt,
+        long timestampMs
+    ) {}
+
+    public record BanDecision(
+        UUID playerId,
+        String playerName,
+        AutoBanConfig.Mode mode,
+        String tier,
+        String reason,
+        long triggeredAtMs,
+        long executeAtMs,
+        float pingMs,
+        float serverMspt,
+        List<EvidenceEntry> evidence
+    ) {}
+
+    public record StatusSnapshot(
+        boolean enabled,
+        String mode,
+        boolean circuitBreakerTripped,
+        long totalBansTriggered,
+        long totalBansExecuted,
+        long totalSuppressedBySafety,
+        int pendingWaveBans
+    ) {}
+
+    private static final int MAX_EVIDENCE_HISTORY = 24;
+
+    private volatile AutoBanConfig config;
+    private final Path dataDir;
+    private final Consumer<String> logger;
+    private final Consumer<BanDecision> executeBanCallback;
+    private final Gson gson = new Gson();
+    private final Object evidenceLock = new Object();
+    private final Object breakerLock = new Object();
+
+    private final ConcurrentHashMap<UUID, PlayerEvidence> players = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<BanDecision> pendingWaveBans = new ConcurrentLinkedQueue<>();
+    // UUIDs whose permanent ban was actually executed (reloaded from evidence/bans.jsonl on startup)
+    private final Set<UUID> knownBannedIds = ConcurrentHashMap.newKeySet();
+
+    private volatile long lastLagSpikeMs = -1_000_000_000L;
+    private volatile long circuitBreakerUntilMs = -1L;
+    private final Deque<TriggerMark> recentTriggers = new ArrayDeque<>();
+
+    private final AtomicLong totalBansTriggered = new AtomicLong();
+    private final AtomicLong totalBansExecuted = new AtomicLong();
+    private final AtomicLong totalSuppressedBySafety = new AtomicLong();
+
+    private record TriggerMark(long timestampMs, UUID playerId) {}
+
+    private static final class PlayerEvidence {
+        boolean bannedLatched = false;
+        long graceUntilMs = 0L;
+        long lastActivityMs = 0L;
+
+        int espAttackCount = 0;
+        int oreHitCount = 0;
+
+        int physicsCount = 0;
+        long lastPhysicsMs = -1_000_000_000L;
+
+        int mlPoints = 0;
+        long lastMlMs = -1_000_000_000L;
+
+        int baritonePoints = 0;
+        long lastBaritoneMs = -1_000_000_000L;
+
+        int xrayPoints = 0;
+        long lastXrayMs = -1_000_000_000L;
+
+        int espStarePoints = 0;
+        long lastEspStareMs = -1_000_000_000L;
+
+        final Deque<EvidenceEntry> history = new ArrayDeque<>(MAX_EVIDENCE_HISTORY);
+
+        void decayIfStale(long nowMs, long decayMs) {
+            if (decayMs > 0 && lastActivityMs > 0 && (nowMs - lastActivityMs) > decayMs) {
+                espAttackCount = 0;
+                oreHitCount = 0;
+                physicsCount = 0;
+                mlPoints = 0;
+                baritonePoints = 0;
+                xrayPoints = 0;
+                espStarePoints = 0;
+                history.clear();
+            }
+        }
+
+        void addHistory(EvidenceEntry entry) {
+            if (history.size() >= MAX_EVIDENCE_HISTORY) {
+                history.removeFirst();
+            }
+            history.addLast(entry);
+            lastActivityMs = entry.timestampMs();
+        }
+
+        int consensusScore(AutoBanConfig cfg) {
+            int physicsPts = physicsCount * cfg.physicsPointsPerEvent;
+            return physicsPts + mlPoints + baritonePoints + xrayPoints + espStarePoints;
+        }
+    }
+
+    public AutoBanEngine(
+        AutoBanConfig config,
+        Path dataDir,
+        Consumer<String> logger,
+        Consumer<BanDecision> executeBanCallback
+    ) {
+        this.config = config;
+        this.dataDir = dataDir;
+        this.logger = logger;
+        this.executeBanCallback = executeBanCallback;
+        loadKnownBannedIds();
+    }
+
+    public AutoBanConfig getConfig() {
+        return config;
+    }
+
+    public void setConfig(AutoBanConfig config) {
+        this.config = config;
+    }
+
+    public void observeServerMspt(float serverMspt, long nowMs) {
+        if (serverMspt > config.maxMspt) {
+            lastLagSpikeMs = Math.max(lastLagSpikeMs, nowMs);
+        }
+    }
+
+    public void grantPlayerGrace(UUID playerId, long durationMs, long nowMs) {
+        if (playerId == null || durationMs <= 0) return;
+        PlayerEvidence pe = players.computeIfAbsent(playerId, k -> new PlayerEvidence());
+        synchronized (pe) {
+            pe.graceUntilMs = Math.max(pe.graceUntilMs, nowMs + durationMs);
+        }
+    }
+
+    public void removePlayer(UUID playerId) {
+        if (playerId != null) {
+            players.remove(playerId);
+        }
+    }
+
+    /**
+     * Called when a player joins the server.
+     * - Always clears any stale in-memory player evidence so sessions start cleanly.
+     * - If the player was previously permanently banned (and therefore has now been unbanned),
+     *   also clears any pending wave bans, circuit-breaker marks, and persisted evidence records.
+     * - If the player was only queued in WAVE mode (never banned yet), keeps their pending wave ban
+     *   so they cannot dodge a scheduled wave simply by relogging.
+     *
+     * @return true if the player was previously banned and has now been fully cleared
+     */
+    public boolean onPlayerJoin(UUID playerId, String playerName) {
+        if (playerId == null) return false;
+        players.remove(playerId);
+        if (knownBannedIds.remove(playerId)) {
+            removePendingAndBreakerMarks(playerId);
+            purgeEvidenceRecords(playerId);
+            logger.accept(
+                "[MLAC] Cleared all anti-cheat state and evidence for unbanned player "
+                    + (playerName != null ? playerName : playerId) + " (" + playerId + ")."
+            );
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Unconditionally clears every trace of a player (in-memory evidence, ban latch,
+     * queued wave bans, circuit-breaker marks, known-banned tracking, and persisted evidence).
+     */
+    public boolean clearPlayer(UUID playerId) {
+        if (playerId == null) return false;
+        boolean hadState = players.remove(playerId) != null;
+        boolean hadKnownBan = knownBannedIds.remove(playerId);
+        boolean hadPending = removePendingAndBreakerMarks(playerId);
+        boolean purgedFile = purgeEvidenceRecords(playerId);
+        return hadState || hadKnownBan || hadPending || purgedFile;
+    }
+
+    public boolean isKnownBanned(UUID playerId) {
+        return playerId != null && knownBannedIds.contains(playerId);
+    }
+
+    private boolean removePendingAndBreakerMarks(UUID playerId) {
+        boolean removedPending = pendingWaveBans.removeIf(bd -> playerId.equals(bd.playerId()));
+        synchronized (breakerLock) {
+            recentTriggers.removeIf(tm -> playerId.equals(tm.playerId()));
+        }
+        return removedPending;
+    }
+
+    /**
+     * Record a verified signal and return a BanDecision if the player now meets permanent-ban criteria.
+     * Safe to call from any thread (main server thread or async ML workers).
+     */
+    public BanDecision recordSignal(
+        UUID playerId,
+        String playerName,
+        SignalType type,
+        String detail,
+        float pingMs,
+        float serverMspt,
+        int onlinePlayerCount,
+        long nowMs
+    ) {
+        AutoBanConfig cfg = this.config;
+        if (!cfg.enabled || playerId == null || type == null) {
+            return null;
+        }
+
+        observeServerMspt(serverMspt, nowMs);
+
+        // Fail-closed global lag gate (includes post-lag packet-burst cooldown)
+        if (serverMspt > cfg.maxMspt || (nowMs - lastLagSpikeMs) < cfg.postLagCooldownMs) {
+            totalSuppressedBySafety.incrementAndGet();
+            return null;
+        }
+
+        // Fail-closed circuit breaker
+        if (isCircuitBreakerTripped(nowMs)) {
+            totalSuppressedBySafety.incrementAndGet();
+            return null;
+        }
+
+        // Fail-closed per-player ping gate
+        if (Float.isNaN(pingMs) || pingMs > cfg.maxPingMs) {
+            totalSuppressedBySafety.incrementAndGet();
+            return null;
+        }
+
+        PlayerEvidence pe = players.computeIfAbsent(playerId, k -> new PlayerEvidence());
+        BanDecision decision = null;
+
+        synchronized (pe) {
+            if (pe.bannedLatched) {
+                return null;
+            }
+            if (nowMs < pe.graceUntilMs) {
+                totalSuppressedBySafety.incrementAndGet();
+                return null;
+            }
+
+            pe.decayIfStale(nowMs, cfg.evidenceDecayMs);
+
+            boolean counted = switch (type) {
+                case HONEYPOT_ESP_ATTACK -> {
+                    pe.espAttackCount++;
+                    yield true;
+                }
+                case HONEYPOT_ORE_HIT -> {
+                    pe.oreHitCount++;
+                    yield true;
+                }
+                case PHYSICS -> {
+                    if ((nowMs - pe.lastPhysicsMs) < cfg.physicsSignalCooldownMs) yield false;
+                    pe.lastPhysicsMs = nowMs;
+                    pe.physicsCount++;
+                    yield true;
+                }
+                case ML -> {
+                    if ((nowMs - pe.lastMlMs) < cfg.mlSignalCooldownMs) yield false;
+                    pe.lastMlMs = nowMs;
+                    pe.mlPoints = Math.min(cfg.mlMaxPoints, pe.mlPoints + cfg.mlPointsPerEvent);
+                    yield true;
+                }
+                case BARITONE -> {
+                    if ((nowMs - pe.lastBaritoneMs) < cfg.specialistCooldownMs) yield false;
+                    pe.lastBaritoneMs = nowMs;
+                    pe.baritonePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.baritonePoints + cfg.specialistPointsPerEvent);
+                    yield true;
+                }
+                case XRAY_HEURISTIC -> {
+                    if ((nowMs - pe.lastXrayMs) < cfg.specialistCooldownMs) yield false;
+                    pe.lastXrayMs = nowMs;
+                    pe.xrayPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.xrayPoints + cfg.specialistPointsPerEvent);
+                    yield true;
+                }
+                case HONEYPOT_ESP_STARE -> {
+                    if ((nowMs - pe.lastEspStareMs) < cfg.specialistCooldownMs) yield false;
+                    pe.lastEspStareMs = nowMs;
+                    pe.espStarePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.espStarePoints + cfg.specialistPointsPerEvent);
+                    yield true;
+                }
+            };
+
+            if (!counted) {
+                return null;
+            }
+
+            pe.addHistory(new EvidenceEntry(type, detail != null ? detail : type.name(), pingMs, serverMspt, nowMs));
+
+            String tier = null;
+            String reason = null;
+            if (pe.espAttackCount >= Math.max(1, cfg.honeypotEspAttacksRequired)) {
+                tier = "TIER1_HONEYPOT_ESP";
+                reason = "Confirmed hidden ESP/KillAura bait attacks (" + pe.espAttackCount + ")";
+            } else if (pe.oreHitCount >= Math.max(1, cfg.honeypotOreHitsRequired)) {
+                tier = "TIER1_HONEYPOT_ORE";
+                reason = "Confirmed buried X-Ray bait ore hits (" + pe.oreHitCount + ")";
+            } else if (pe.physicsCount >= Math.max(1, cfg.physicsViolationsRequired)) {
+                tier = "TIER2_PHYSICS";
+                reason = "Sustained deterministic physics violations (" + pe.physicsCount + ")";
+            } else {
+                int score = pe.consensusScore(cfg);
+                if (score >= Math.max(1, cfg.consensusScoreRequired)) {
+                    tier = "TIER3_CONSENSUS";
+                    reason = String.format(
+                        Locale.ROOT,
+                        "Multi-signal consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d)",
+                        score, cfg.consensusScoreRequired,
+                        pe.physicsCount * cfg.physicsPointsPerEvent,
+                        pe.mlPoints, pe.baritonePoints, pe.xrayPoints, pe.espStarePoints
+                    );
+                }
+            }
+
+            if (tier == null) {
+                return null;
+            }
+
+            // Check circuit breaker BEFORE latching/executing this ban
+            if (cfg.circuitBreakerEnabled && checkAndMaybeTripBreaker(playerId, onlinePlayerCount, nowMs, cfg)) {
+                totalSuppressedBySafety.incrementAndGet();
+                return null;
+            }
+
+            // One-shot latch so this player can never trigger duplicate ban actions
+            pe.bannedLatched = true;
+            AutoBanConfig.Mode mode = cfg.resolvedMode();
+            long executeAtMs = nowMs;
+            if (mode == AutoBanConfig.Mode.WAVE && !tier.startsWith("TIER1_")) {
+                long minD = Math.max(0L, cfg.waveMinDelayMs);
+                long maxD = Math.max(minD, cfg.waveMaxDelayMs);
+                long delay = maxD > minD ? ThreadLocalRandom.current().nextLong(minD, maxD + 1L) : minD;
+                executeAtMs = nowMs + delay;
+            }
+
+            decision = new BanDecision(
+                playerId,
+                playerName != null ? playerName : playerId.toString(),
+                mode,
+                tier,
+                reason,
+                nowMs,
+                executeAtMs,
+                pingMs,
+                serverMspt,
+                List.copyOf(pe.history)
+            );
+        }
+
+        totalBansTriggered.incrementAndGet();
+        writeEvidenceRecord(decision);
+
+        switch (decision.mode()) {
+            case SHADOW -> logger.accept(
+                "[MLAC] [AUTO-BAN SHADOW] Would permanently ban " + decision.playerName()
+                    + " [" + decision.tier() + "]: " + decision.reason()
+            );
+            case WAVE -> {
+                if (decision.executeAtMs() <= nowMs) {
+                    markExecutedAndCallback(decision);
+                } else {
+                    pendingWaveBans.add(decision);
+                    long delayMin = Math.max(1L, (decision.executeAtMs() - nowMs) / 60_000L);
+                    logger.accept(
+                        "[MLAC] [AUTO-BAN WAVE] Queued permanent ban for " + decision.playerName()
+                            + " in ~" + delayMin + "m [" + decision.tier() + "]: " + decision.reason()
+                    );
+                }
+            }
+            case BAN -> markExecutedAndCallback(decision);
+        }
+
+        return decision;
+    }
+
+    private void markExecutedAndCallback(BanDecision decision) {
+        knownBannedIds.add(decision.playerId());
+        totalBansExecuted.incrementAndGet();
+        executeBanCallback.accept(decision);
+    }
+
+    /**
+     * Execute any queued WAVE permanent bans whose scheduled time has arrived.
+     * Call periodically from the main server thread.
+     */
+    public int pollDueWaveBans(long nowMs) {
+        if (pendingWaveBans.isEmpty()) return 0;
+        if (isCircuitBreakerTripped(nowMs)) return 0;
+
+        int executed = 0;
+        List<BanDecision> due = null;
+        Iterator<BanDecision> it = pendingWaveBans.iterator();
+        while (it.hasNext()) {
+            BanDecision bd = it.next();
+            if (nowMs >= bd.executeAtMs()) {
+                it.remove();
+                if (due == null) due = new ArrayList<>();
+                due.add(bd);
+            }
+        }
+        if (due != null) {
+            for (BanDecision bd : due) {
+                markExecutedAndCallback(bd);
+                executed++;
+            }
+        }
+        return executed;
+    }
+
+    public boolean isCircuitBreakerTripped(long nowMs) {
+        return nowMs < circuitBreakerUntilMs;
+    }
+
+    private boolean checkAndMaybeTripBreaker(UUID triggeringPlayer, int onlinePlayerCount, long nowMs, AutoBanConfig cfg) {
+        synchronized (breakerLock) {
+            long cutoff = nowMs - Math.max(1_000L, cfg.circuitBreakerWindowMs);
+            while (!recentTriggers.isEmpty() && recentTriggers.peekFirst().timestampMs() < cutoff) {
+                recentTriggers.removeFirst();
+            }
+            recentTriggers.addLast(new TriggerMark(nowMs, triggeringPlayer));
+
+            Set<UUID> uniquePlayers = ConcurrentHashMap.newKeySet();
+            for (TriggerMark tm : recentTriggers) {
+                uniquePlayers.add(tm.playerId());
+            }
+            int distinct = uniquePlayers.size();
+            int safeOnline = Math.max(1, onlinePlayerCount);
+            double fraction = (double) distinct / safeOnline;
+
+            if (distinct >= cfg.circuitBreakerMinPlayers && fraction >= cfg.circuitBreakerMaxPlayerFraction) {
+                circuitBreakerUntilMs = nowMs + Math.max(1_000L, cfg.circuitBreakerFreezeMs);
+                recentTriggers.clear();
+                logger.accept(String.format(
+                    Locale.ROOT,
+                    "[MLAC] [CIRCUIT-BREAKER] TRIPPED! %d/%d players (%.1f%%) hit ban threshold within %ds. Freezing auto-bans for %dm.",
+                    distinct, safeOnline, fraction * 100.0,
+                    cfg.circuitBreakerWindowMs / 1000L,
+                    cfg.circuitBreakerFreezeMs / 60_000L
+                ));
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private void loadKnownBannedIds() {
+        if (dataDir == null) return;
+        Path file = dataDir.resolve("evidence").resolve("bans.jsonl");
+        if (!Files.isRegularFile(file)) return;
+        synchronized (evidenceLock) {
+            try {
+                for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                    if (line.isBlank()) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> obj = gson.fromJson(line, Map.class);
+                    if (obj == null) continue;
+                    Object modeObj = obj.get("mode");
+                    if ("SHADOW".equals(modeObj)) continue;
+                    Object idObj = obj.get("playerId");
+                    if (idObj instanceof String s) {
+                        try {
+                            knownBannedIds.add(UUID.fromString(s));
+                        } catch (IllegalArgumentException ignored) {}
+                    }
+                }
+            } catch (Exception e) {
+                logger.accept("[MLAC] Failed to load known banned IDs: " + e.getMessage());
+            }
+        }
+    }
+
+    private boolean purgeEvidenceRecords(UUID playerId) {
+        if (dataDir == null || playerId == null) return false;
+        Path file = dataDir.resolve("evidence").resolve("bans.jsonl");
+        if (!Files.isRegularFile(file)) return false;
+        String target = playerId.toString();
+        synchronized (evidenceLock) {
+            try {
+                List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+                List<String> kept = new ArrayList<>(lines.size());
+                boolean removedAny = false;
+                for (String line : lines) {
+                    if (line.isBlank()) continue;
+                    boolean match = false;
+                    try {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> obj = gson.fromJson(line, Map.class);
+                        if (obj != null && target.equals(obj.get("playerId"))) {
+                            match = true;
+                        }
+                    } catch (Exception ignored) {}
+                    if (match) {
+                        removedAny = true;
+                    } else {
+                        kept.add(line);
+                    }
+                }
+                if (removedAny) {
+                    try (BufferedWriter bw = Files.newBufferedWriter(
+                        file, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING
+                    )) {
+                        for (String line : kept) {
+                            bw.write(line);
+                            bw.newLine();
+                        }
+                    }
+                }
+                return removedAny;
+            } catch (IOException e) {
+                logger.accept("[MLAC] Failed to purge evidence for " + playerId + ": " + e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    private void writeEvidenceRecord(BanDecision decision) {
+        if (dataDir == null) return;
+        try {
+            Path dir = dataDir.resolve("evidence");
+            Files.createDirectories(dir);
+            Path file = dir.resolve("bans.jsonl");
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("playerId", decision.playerId().toString());
+            row.put("playerName", decision.playerName());
+            row.put("mode", decision.mode().name());
+            row.put("tier", decision.tier());
+            row.put("reason", decision.reason());
+            row.put("triggeredAtMs", decision.triggeredAtMs());
+            row.put("executeAtMs", decision.executeAtMs());
+            row.put("pingMs", decision.pingMs());
+            row.put("serverMspt", decision.serverMspt());
+            row.put("evidence", decision.evidence());
+            String line = gson.toJson(row);
+            synchronized (evidenceLock) {
+                try (BufferedWriter bw = Files.newBufferedWriter(
+                    file, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND
+                )) {
+                    bw.write(line);
+                    bw.newLine();
+                }
+            }
+        } catch (IOException e) {
+            logger.accept("[MLAC] Failed to write ban evidence: " + e.getMessage());
+        }
+    }
+
+    public StatusSnapshot status(long nowMs) {
+        AutoBanConfig cfg = this.config;
+        return new StatusSnapshot(
+            cfg.enabled,
+            cfg.resolvedMode().name(),
+            isCircuitBreakerTripped(nowMs),
+            totalBansTriggered.get(),
+            totalBansExecuted.get(),
+            totalSuppressedBySafety.get(),
+            pendingWaveBans.size()
+        );
+    }
+}

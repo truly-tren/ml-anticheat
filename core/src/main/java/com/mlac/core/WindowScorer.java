@@ -16,6 +16,7 @@ public final class WindowScorer {
     private float lastWindowProb = 0f;
     private float lastAggScore = 0f;
     private long lastAlertMs = 0L;
+    private boolean punishLatched = false;
 
     public WindowScorer(ScoringConfig config) {
         this.config = config;
@@ -62,8 +63,21 @@ public final class WindowScorer {
             lastAlertMs = nowMs;
         }
 
-        boolean shouldPunish = config.isPunishEnabled()
+        if (buffer < config.alertBufferThreshold) {
+            punishLatched = false;
+        }
+
+        boolean shouldPunish = !punishLatched
+            && config.isPunishEnabled()
+            && count >= Math.min(3, recentProbs.length)
+            && pingMs <= config.highPingMs
+            && effectiveProb >= config.alertWindowProb
+            && agg >= config.alertAggScore
             && buffer >= config.punishBufferThreshold;
+
+        if (shouldPunish) {
+            punishLatched = true;
+        }
 
         return new ScoreResult(lastWindowProb, agg, buffer, shouldAlert, shouldPunish);
     }
@@ -113,6 +127,7 @@ public final class WindowScorer {
         buffer = 0f;
         lastWindowProb = 0f;
         lastAggScore = 0f;
+        punishLatched = false;
     }
 
     public synchronized float getBuffer() { return buffer; }

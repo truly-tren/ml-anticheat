@@ -5,6 +5,8 @@ import com.google.gson.GsonBuilder;
 import com.mlac.core.AlertEvent;
 import com.mlac.core.AntiEspState;
 import com.mlac.core.AsyncAntiCheatEngine;
+import com.mlac.core.AutoBanConfig;
+import com.mlac.core.AutoBanEngine;
 import com.mlac.core.HoneypotEspTrap;
 import com.mlac.core.InferenceEngine;
 import com.mlac.core.MiningBehaviorTracker;
@@ -40,6 +42,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.PermissionCheck;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.server.players.NameAndId;
+import net.minecraft.server.players.UserBanListEntry;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
@@ -65,6 +69,8 @@ public final class MlAntiCheatFabric implements ModInitializer {
     private static AsyncAntiCheatEngine ENGINE;
     private static ScoringConfig CONFIG;
     private static PhysicsConfig PHYSICS_CONFIG;
+    private static AutoBanConfig AUTO_BAN_CONFIG;
+    private static AutoBanEngine AUTO_BAN_ENGINE;
     private static AntiEspState ANTI_ESP;
     private static int ANTI_ESP_TICK_COUNTER = 0;
     private static MinecraftServer SERVER;
@@ -82,12 +88,24 @@ public final class MlAntiCheatFabric implements ModInitializer {
         return ANTI_ESP;
     }
 
+    public static AutoBanEngine getAutoBanEngine() {
+        return AUTO_BAN_ENGINE;
+    }
+
     @Override
     public void onInitialize() {
         Path dataDir = FabricLoader.getInstance().getConfigDir().resolve("mlac");
         CONFIG = loadOrCreateConfig(dataDir);
         PHYSICS_CONFIG = loadOrCreatePhysicsConfig(dataDir);
+        AUTO_BAN_CONFIG = loadOrCreateAutoBanConfig(dataDir);
         ANTI_ESP = loadOrCreateAntiEspConfig(dataDir);
+
+        AUTO_BAN_ENGINE = new AutoBanEngine(
+            AUTO_BAN_CONFIG,
+            dataDir,
+            LOGGER::warn,
+            MlAntiCheatFabric::executePermanentBan
+        );
 
         InferenceEngine model = ModelLoader.load(
             dataDir,
@@ -112,10 +130,16 @@ public final class MlAntiCheatFabric implements ModInitializer {
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer sp = handler.player;
-            PlayerTelemetryState st = ENGINE.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
+            UUID id = sp.getUUID();
+            // Guarantee a completely clean slate on join (and purge persisted evidence if unbanned)
+            if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.onPlayerJoin(id, sp.getGameProfile().name());
+            if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
+            ENGINE.remove(id);
+            PlayerTelemetryState st = ENGINE.getOrCreate(id, sp.getGameProfile().name());
             st.onTeleportOrReset(sp.getX(), sp.getY(), sp.getZ(), sp.getYRot(), sp.getXRot(), 40);
+            if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(id, 4_000L, System.currentTimeMillis());
             if (sp.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
-                ALERT_SUBSCRIBERS.add(sp.getUUID());
+                ALERT_SUBSCRIBERS.add(id);
             }
         });
 
@@ -123,12 +147,14 @@ public final class MlAntiCheatFabric implements ModInitializer {
             UUID id = handler.player.getUUID();
             ALERT_SUBSCRIBERS.remove(id);
             if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
+            if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.removePlayer(id);
             ENGINE.remove(id);
         });
 
         ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
             PlayerTelemetryState st = ENGINE.getOrCreate(newPlayer.getUUID(), newPlayer.getGameProfile().name());
             st.onTeleportOrReset(newPlayer.getX(), newPlayer.getY(), newPlayer.getZ(), newPlayer.getYRot(), newPlayer.getXRot(), 40);
+            if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(newPlayer.getUUID(), 4_000L, System.currentTimeMillis());
         });
 
         ServerTickEvents.END_SERVER_TICK.register(MlAntiCheatFabric::tickAllPlayers);
@@ -174,16 +200,35 @@ public final class MlAntiCheatFabric implements ModInitializer {
                                     }
                                     return setRecording(ctx.getSource(), target, second);
                                 }))))
+                    .then(Commands.literal("clear")
+                        .then(Commands.argument("target", StringArgument.word())
+                            .executes(ctx -> {
+                                String raw = StringArgument.getString(ctx, "target");
+                                UUID id = resolvePlayerId(ctx.getSource().getServer(), raw);
+                                if (id == null) {
+                                    ctx.getSource().sendFailure(Component.literal("[MLAC] Could not resolve player or UUID: " + raw));
+                                    return 0;
+                                }
+                                if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.clearPlayer(id);
+                                if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
+                                if (ENGINE != null) ENGINE.remove(id);
+                                ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Cleared all anti-cheat state and evidence for " + raw + " (" + id + ")."), false);
+                                return Command.SINGLE_SUCCESS;
+                            })))
                     .then(Commands.literal("status").executes(ctx -> {
                         AsyncAntiCheatEngine.StatusSnapshot s = ENGINE.status();
                         float mspt = SERVER != null ? SERVER.getCurrentSmoothedTickTime() : 0f;
+                        AutoBanEngine.StatusSnapshot ab = AUTO_BAN_ENGINE.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s",
+                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
                             s.backend(), s.trackedPlayers(), s.inferencesRun(), s.droppedWindows(),
                             s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.queueDepth(),
                             mspt, ANTI_ESP != null ? ANTI_ESP.totalHiddenPairs() : 0,
-                            CONFIG.isPunishEnabled() ? "PUNISH(" + CONFIG.punishmentAction + ")" : "ALERT-ONLY"
+                            CONFIG.isPunishEnabled() ? CONFIG.punishmentAction : "ALERT-ONLY",
+                            ab.enabled() ? ab.mode() : "OFF",
+                            ab.totalBansTriggered(), ab.totalBansExecuted(), ab.totalSuppressedBySafety(),
+                            ab.pendingWaveBans(), ab.circuitBreakerTripped() ? "TRIPPED" : "OK"
                         );
                         ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
                         return Command.SINGLE_SUCCESS;
@@ -191,13 +236,20 @@ public final class MlAntiCheatFabric implements ModInitializer {
             );
         });
 
-        LOGGER.info("MLAntiCheat Fabric enabled (backend={}, mode={})",
-            model.backendName(), CONFIG.isPunishEnabled() ? CONFIG.punishmentAction : "ALERT-ONLY");
+        LOGGER.info("MLAntiCheat Fabric enabled (backend={}, mode={}, autoban={})",
+            model.backendName(),
+            CONFIG.isPunishEnabled() ? CONFIG.punishmentAction : "ALERT-ONLY",
+            AUTO_BAN_CONFIG.enabled ? AUTO_BAN_CONFIG.resolvedMode() : "OFF");
     }
 
     private static void tickAllPlayers(MinecraftServer server) {
         if (ENGINE == null) return;
         float mspt = server.getCurrentSmoothedTickTime();
+        long tickNowMs = System.currentTimeMillis();
+        if (AUTO_BAN_ENGINE != null) {
+            AUTO_BAN_ENGINE.observeServerMspt(mspt, tickNowMs);
+            AUTO_BAN_ENGINE.pollDueWaveBans(tickNowMs);
+        }
         int stride = CONFIG.inferenceStride;
 
         for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
@@ -231,6 +283,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
 
             if (inSpecialBlock || onBounceOrSticky) {
                 st.getPhysics().grantGrace(18);
+                if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(sp.getUUID(), 1_500L, System.currentTimeMillis());
             }
 
             // Deterministic server-verified ground check (defeats NoFall & catches Fly/Hover immediately)
@@ -252,6 +305,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
             );
             if (act.alertDetail() != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), act.alertDetail(), pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, act.alertDetail(), pingMs, mspt);
             }
             if (act.enforceFallDistance() > 0.0) {
                 sp.causeFallDamage(act.enforceFallDistance(), 1.0f, level.damageSources().fall());
@@ -270,6 +324,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
             );
             if (baritoneAlert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), baritoneAlert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.BARITONE, baritoneAlert, pingMs, mspt);
             }
 
             // Zero-lag Honeypot ESP / KillAura bait entity (strictly behind solid walls)
@@ -381,6 +436,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
             String alert = trap.onTickAim(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot());
             if (alert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), alert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_STARE, alert, pingMs, mspt);
             }
             return;
         }
@@ -400,6 +456,16 @@ public final class MlAntiCheatFabric implements ModInitializer {
             ));
             trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
         }
+    }
+
+    private static UUID resolvePlayerId(MinecraftServer srv, String raw) {
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException ignored) {}
+        ServerPlayer online = srv.getPlayerList().getPlayerByName(raw);
+        if (online != null) return online.getUUID();
+        var cached = srv.services().nameToIdCache().get(raw);
+        return cached.map(NameAndId::id).orElse(null);
     }
 
     private static int ampOf(MobEffectInstance inst) {
@@ -461,17 +527,46 @@ public final class MlAntiCheatFabric implements ModInitializer {
         }
     }
 
+    public static void recordBanSignal(UUID playerId, String playerName, AutoBanEngine.SignalType type, String detail, float pingMs, float mspt) {
+        if (AUTO_BAN_ENGINE == null || SERVER == null) return;
+        int online = SERVER.getPlayerList().getPlayerCount();
+        AUTO_BAN_ENGINE.recordSignal(playerId, playerName, type, detail, pingMs, mspt, online, System.currentTimeMillis());
+    }
+
+    private static void executePermanentBan(AutoBanEngine.BanDecision dec) {
+        MinecraftServer srv = SERVER;
+        if (srv == null) return;
+        srv.execute(() -> {
+            String reason = AUTO_BAN_CONFIG.banMessage;
+            NameAndId entry = new NameAndId(dec.playerId(), dec.playerName());
+            srv.getPlayerList().getBans().add(new UserBanListEntry(entry, null, "MLAntiCheat", null, reason));
+            LOGGER.warn(
+                "[MLAC] [PERMA-BAN] Permanently banned {} ({}) [{}]: {}",
+                dec.playerName(), dec.playerId(), dec.tier(), dec.reason()
+            );
+            ServerPlayer target = srv.getPlayerList().getPlayer(dec.playerId());
+            if (target != null) {
+                target.connection.disconnect(Component.literal(reason));
+            }
+        });
+    }
+
     private static void handlePunish(AlertEvent ev) {
         if (!CONFIG.isPunishEnabled()) return;
-        MinecraftServer srv = SERVER;
-        if (srv != null) {
-            srv.execute(() -> {
-                ServerPlayer target = srv.getPlayerList().getPlayer(ev.playerId());
-                if (target != null) {
-                    target.connection.disconnect(Component.literal("Disconnected by anti-cheat (anomalous behavior detected)."));
-                }
-            });
+        if (CONFIG.punishmentAction.equalsIgnoreCase("KICK")) {
+            MinecraftServer srv = SERVER;
+            if (srv != null) {
+                srv.execute(() -> {
+                    ServerPlayer target = srv.getPlayerList().getPlayer(ev.playerId());
+                    if (target != null) {
+                        target.connection.disconnect(Component.literal("Disconnected by anti-cheat (anomalous behavior detected)."));
+                    }
+                });
+            }
+            return;
         }
+        String detail = String.format(Locale.ROOT, "ML[%s] p=%.2f agg=%.2f buf=%.1f", ev.category(), ev.windowProb(), ev.aggScore(), ev.buffer());
+        recordBanSignal(ev.playerId(), ev.playerName(), AutoBanEngine.SignalType.ML, detail, ev.pingMs(), ev.serverMspt());
     }
 
     private static ScoringConfig loadOrCreateConfig(Path dataDir) {
@@ -509,6 +604,25 @@ public final class MlAntiCheatFabric implements ModInitializer {
         } catch (IOException e) {
             LOGGER.warn("Failed to read/write physics.json, using defaults: {}", e.getMessage());
             return new PhysicsConfig();
+        }
+    }
+
+    private static AutoBanConfig loadOrCreateAutoBanConfig(Path dataDir) {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Path file = dataDir.resolve("autoban.json");
+        try {
+            Files.createDirectories(dataDir);
+            if (Files.isRegularFile(file)) {
+                String raw = Files.readString(file, StandardCharsets.UTF_8);
+                AutoBanConfig loaded = gson.fromJson(raw, AutoBanConfig.class);
+                if (loaded != null) return loaded;
+            }
+            AutoBanConfig def = new AutoBanConfig();
+            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
+            return def;
+        } catch (IOException e) {
+            LOGGER.warn("Failed to read/write autoban.json, using defaults: {}", e.getMessage());
+            return new AutoBanConfig();
         }
     }
 

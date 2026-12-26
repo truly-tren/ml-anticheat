@@ -35,6 +35,9 @@ public abstract class ServerCommonPacketListenerImplMixin {
             if (st != null) {
                 st.getPhysics().grantVelocityGrace(28);
             }
+            if (MlAntiCheatFabric.getAutoBanEngine() != null) {
+                MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 2_000L, System.currentTimeMillis());
+            }
         } else if (packet instanceof ClientboundExplodePacket exp) {
             Vec3 c = exp.center();
             double r = exp.radius() * 2.0 + 8.0;
@@ -42,6 +45,9 @@ public abstract class ServerCommonPacketListenerImplMixin {
                 PlayerTelemetryState st = engine.get(sp.getUUID());
                 if (st != null) {
                     st.getPhysics().grantVelocityGrace(30);
+                }
+                if (MlAntiCheatFabric.getAutoBanEngine() != null) {
+                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 2_500L, System.currentTimeMillis());
                 }
             }
         }

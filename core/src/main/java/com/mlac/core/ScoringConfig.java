@@ -19,8 +19,9 @@ public final class ScoringConfig {
     public float alertBufferThreshold = 2.5f;
     public float punishBufferThreshold = 12.0f;
 
-    // Alert-only by default (NONE | KICK)
-    public String punishmentAction = "NONE";
+    // Alert-only by default on standalone ML (NONE | KICK | AUTOBAN)
+    // AutoBanEngine handles multi-signal permanent banning safely.
+    public String punishmentAction = "AUTOBAN";
 
     // Network & server safety grace thresholds (never false-flag during server lag)
     public float maxMsptGrace = 75.0f;
@@ -48,6 +49,9 @@ public final class ScoringConfig {
     public long alertCooldownMs = 2000L;
 
     public boolean isPunishEnabled() {
-        return punishmentAction != null && punishmentAction.equalsIgnoreCase("KICK");
+        if (punishmentAction == null) return false;
+        return punishmentAction.equalsIgnoreCase("KICK")
+            || punishmentAction.equalsIgnoreCase("BAN")
+            || punishmentAction.equalsIgnoreCase("AUTOBAN");
     }
 }

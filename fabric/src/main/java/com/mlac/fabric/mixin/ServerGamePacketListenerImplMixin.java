@@ -1,6 +1,7 @@
 package com.mlac.fabric.mixin;
 
 import com.mlac.core.AsyncAntiCheatEngine;
+import com.mlac.core.AutoBanEngine;
 import com.mlac.core.HoneypotOreTrap;
 import com.mlac.core.MiningBehaviorTracker;
 import com.mlac.core.PlayerTelemetryState;
@@ -61,7 +62,10 @@ public abstract class ServerGamePacketListenerImplMixin {
         String espHit = st.getHoneypotEspTrap().onAttack(packet.entityId());
         if (espHit != null) {
             player.connection.send(new ClientboundRemoveEntitiesPacket(packet.entityId()));
-            MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), espHit, player.connection.latency(), player.level().getServer().getCurrentSmoothedTickTime());
+            float ping = player.connection.latency();
+            float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+            MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), espHit, ping, mspt);
+            MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
             return;
         }
         Entity target = player.level().getEntity(packet.entityId());
@@ -73,9 +77,12 @@ public abstract class ServerGamePacketListenerImplMixin {
             float ang = TargetMath.angleDeltaDegrees(eye.x, eye.y, eye.z, player.getYRot(), player.getXRot(), center.x, center.y, center.z);
             st.onAttack(dist, ang);
             float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
-            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, player.connection.latency(), System.currentTimeMillis());
+            float ping = player.connection.latency();
+            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, System.currentTimeMillis());
             if (reachAlert != null) {
-                MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reachAlert, player.connection.latency(), player.level().getServer().getCurrentSmoothedTickTime());
+                float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+                MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reachAlert, ping, mspt);
+                MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, reachAlert, ping, mspt);
             }
         } else {
             st.onAttack(0f, 0f);
@@ -105,7 +112,10 @@ public abstract class ServerGamePacketListenerImplMixin {
                 player.connection.send(new ClientboundBlockUpdatePacket(restorePos, level.getBlockState(restorePos)));
             }
             if (reaction.alertDetail() != null) {
-                MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reaction.alertDetail(), player.connection.latency(), level.getServer().getCurrentSmoothedTickTime());
+                float ping = player.connection.latency();
+                float mspt = level.getServer().getCurrentSmoothedTickTime();
+                MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reaction.alertDetail(), ping, mspt);
+                MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
             }
 
             // X-Ray hidden-vein behavioral specialist
@@ -116,7 +126,10 @@ public abstract class ServerGamePacketListenerImplMixin {
                     bcls, pos.getX(), pos.getY(), pos.getZ(), hidden, nowMs
                 );
                 if (xrayAlert != null) {
-                    MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), xrayAlert, player.connection.latency(), level.getServer().getCurrentSmoothedTickTime());
+                    float ping = player.connection.latency();
+                    float mspt = level.getServer().getCurrentSmoothedTickTime();
+                    MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), xrayAlert, ping, mspt);
+                    MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.XRAY_HEURISTIC, xrayAlert, ping, mspt);
                 }
                 if (bcls == MiningBehaviorTracker.BlockClass.STONE_FILLER) {
                     mlac$maybePlaceHoneypotOre(player, level, st.getHoneypotTrap(), nowMs);
@@ -131,7 +144,10 @@ public abstract class ServerGamePacketListenerImplMixin {
                     System.currentTimeMillis()
                 );
                 if (brkAlert != null) {
-                    MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), brkAlert, player.connection.latency(), player.level().getServer().getCurrentSmoothedTickTime());
+                    float ping = player.connection.latency();
+                    float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+                    MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), brkAlert, ping, mspt);
+                    MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, brkAlert, ping, mspt);
                 }
             }
         } else if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
@@ -163,6 +179,9 @@ public abstract class ServerGamePacketListenerImplMixin {
         PlayerTelemetryState st = engine.get(player.getUUID());
         if (st != null) {
             st.onTeleportOrReset(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot(), 20);
+        }
+        if (MlAntiCheatFabric.getAutoBanEngine() != null) {
+            MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 2_000L, System.currentTimeMillis());
         }
     }
 

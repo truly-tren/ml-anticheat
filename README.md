@@ -18,7 +18,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 - **Async ML Behavioral Detection (`BehaviorConvGRU`):**
   - 64-tick sliding windows with 34 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, and packet cadence.
   - Bounded off-thread executor queue drops windows under extreme load instead of stalling the server thread.
-  - Alert-only by default (`punishment-action: NONE`), with optional `KICK` punishment, MSPT lag grace, and high-ping score scaling.
+  - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
   - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
 - **Deterministic Physics Layer (`PhysicsState`):**
   - NoFall verification against real server block collisions (optional real fall damage enforcement).
@@ -29,7 +29,13 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
   - `MiningBehaviorTracker` — hidden-vein X-Ray / CaveFinder heuristic (ignores cave-exposed ores and deduplicates veins).
   - `HoneypotEspTrap` — synthetic client-side hidden bait entity behind solid walls to catch KillAura / ESP / tracers (Paper & Fabric).
-  - `HoneypotOreTrap` — targeted fake client-side bait ores for underground X-Ray detection (currently wired on Paper).
+  - `HoneypotOreTrap` — targeted fake client-side bait ores for underground X-Ray detection (Paper & Fabric).
+- **Automated Permanent Ban Engine (`AutoBanEngine`):**
+  - Evidence-tiered permanent bans (`BAN` default, plus `WAVE` and `SHADOW` modes) with no temp-ban ladder required.
+  - **Tier 1:** 2+ hidden ESP bait attacks (`HoneypotEspTrap`) or 2+ distinct buried bait ore hits (`HoneypotOreTrap`).
+  - **Tier 2:** 6+ cooldown-separated deterministic physics violations.
+  - **Tier 3:** Multi-signal consensus (`>= 100` points) — ML and each specialist are individually capped at `50`, so probabilistic signals require independent corroboration.
+  - Fail-closed safety gates: MSPT lag freeze + post-lag cooldown, per-player ping and grace-window gates, one-shot ban latch, server-wide anomaly circuit breaker, and JSONL evidence logs at `evidence/bans.jsonl`.
 - **Distance-Gated Anti-ESP (`AntiEspState`):**
   - Players closer than `min-distance` (default 16 blocks) remain visible; distant occluded players are hidden with hysteresis and a hard per-update raycast budget.
 
@@ -66,7 +72,8 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 | Command | Description |
 | --- | --- |
 | `/mlac alerts` | Toggle in-game anti-cheat alerts for yourself (console always receives alerts). |
-| `/mlac status` | Show inference backend, tracked players, total inferences, dropped windows, alerts, recorded windows, average inference time, and queue depth. |
+| `/mlac status` | Show inference backend, tracked players, total inferences, dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
+| `/mlac clear <player\|uuid>` | Unconditionally clear all anti-cheat state, pending wave bans, and persisted evidence for a player. |
 | `/mlac record [player] <legit\|cheat\|stop>` | Record live 64-tick telemetry windows to `recordings/<label>.jsonl` for retraining. |
 
 ## Configuration
