@@ -202,13 +202,11 @@ public final class MlAntiCheatFabric implements ModInitializer {
                                 }))))
                     .then(Commands.literal("pardon")
                         .then(Commands.argument("target", StringArgument.word())
-                            .suggests((c, b) -> {
-                                MinecraftServer srv = c.getSource().getServer();
-                                for (String name : srv.getPlayerList().getBans().getUserList()) {
-                                    b.suggest(name);
-                                }
-                                return b.buildFuture();
-                            })
+                            .suggests(net.minecraft.commands.suggestions.SuggestionProviders.serverOnly(
+                                (srv, ctx, b) -> net.minecraft.commands.suggestions.SuggestionContext.suggest(
+                                    srv.getPlayerList().getBans().getUserList(), b
+                                )
+                            ))
                             .executes(ctx -> {
                                 String raw = StringArgument.getString(ctx, "target");
                                 MinecraftServer srv = ctx.getSource().getServer();

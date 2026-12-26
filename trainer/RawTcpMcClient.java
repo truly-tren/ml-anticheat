@@ -45,6 +45,7 @@ public final class RawTcpMcClient {
 
     // Play state IDs
     private static final int SB_ACCEPT_TP = 0x00;
+    private static final int SB_ATTACK = 0x01;
     private static final int SB_CHUNK_BATCH_RECEIVED = 0x0B;
     private static final int SB_CLIENT_TICK_END = 0x0D;
     private static final int SB_PLAY_KEEP_ALIVE = 0x1C;
@@ -392,6 +393,29 @@ public final class RawTcpMcClient {
                         dyaw = 0.0f;
                         dpitch = 0.0f;
                     }
+                    case "cheat_attrswap" -> {
+                        // Automated attribute-swap packet sandwich: slot(4) -> attack -> slot(0) within <2ms
+                        step = 0.22;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 1.5) * sens;
+                        if (tick == 0) {
+                            sendSlot(out, lock, 0);
+                        } else if (tick % 10 == 0) {
+                            sendSlot(out, lock, 4);
+                            sendAttack(out, lock, 99999);
+                            sendSlot(out, lock, 0);
+                        }
+                    }
+                    case "legit_pvp_swap" -> {
+                        // Manual human hotbar swap (100-200ms round-trip around attack)
+                        step = 0.21;
+                        dyaw = Math.round(rng.nextGaussian() * 5.0) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 2.5) * sens;
+                        int phase = tick % 14;
+                        if (phase == 0) sendSlot(out, lock, 4);
+                        else if (phase == 1) sendAttack(out, lock, 99999);
+                        else if (phase == 3 + rng.nextInt(3)) sendSlot(out, lock, 0);
+                    }
                 }
 
                 x += Math.cos(heading) * step;
@@ -432,6 +456,13 @@ public final class RawTcpMcClient {
         writeLong(p, packed);
         p.write(1); // Direction.UP = 1
         writeVarInt(p, 0); // sequence
+        sendPacket(out, lock, p.toByteArray());
+    }
+
+    private static void sendAttack(DataOutputStream out, Object lock, int entityId) throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        writeVarInt(p, SB_ATTACK);
+        writeVarInt(p, entityId);
         sendPacket(out, lock, p.toByteArray());
     }
 

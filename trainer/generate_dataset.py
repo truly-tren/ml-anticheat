@@ -295,9 +295,14 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 w[t, F_ATK] = 1.0
                 w[t, F_TDIST] = rng.uniform(1.6, 3.3)
                 w[t, F_TANG] = rng.uniform(2.5, 19.0)
+                # Legit manual swap sometimes happens a tick before/after attack (rarely same-tick round-trip)
+                if rng.random() < 0.25:
+                    w[t, F_SLOT] = 1.0
+                elif rng.random() < 0.04:
+                    w[t, F_SLOT] = 2.0
                 last_atk = t
             w[t, F_ATK_INT] = float(min(40, t - last_atk))
-            if rng.random() < 0.08:
+            if w[t, F_SLOT] == 0.0 and rng.random() < 0.08:
                 w[t, F_SLOT] = 1.0
         apply_network(w, rng, 15.0, 190.0, jitter_scale=1.3)
 
@@ -437,6 +442,35 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         sens = 0.15
         human_rotation(w, rng, sens, 1.0)
 
+    elif profile == "attribute_swap_macro":
+        # Automated attribute-swap macro (A -> B -> Attack -> A inside the same tick, F_SLOT >= 2 on attacks)
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 15.0, 170.0, jitter_scale=1.1)
+        manual_aim = rng.random() < 0.55
+        if manual_aim:
+            human_rotation(w, rng, 0.15, 1.3)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.12)
+            sp = rng.uniform(0.19, 0.30)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        cadence = int(rng.choice([8, 9, 10, 11, 12, 13]))
+        last_atk = -cadence
+        for t in range(WINDOW_SIZE):
+            if (t - last_atk) >= cadence + (0 if not manual_aim else int(rng.integers(-1, 2))):
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(1.8, 3.4)
+                w[t, F_TANG] = rng.uniform(1.0, 9.0) if manual_aim else rng.uniform(0.05, 1.4)
+                w[t, F_SLOT] = float(rng.choice([2.0, 2.0, 2.0, 3.0, 4.0]))
+                if not manual_aim:
+                    w[t, F_DYAW] = float(rng.choice([-1.0, 1.0]) * rng.uniform(18.0, 95.0))
+                    w[t, F_DPITCH] = float(rng.uniform(-25.0, 25.0))
+                    w[t, F_GCD_YAW] = rng.uniform(0.24, 0.49)
+                    w[t, F_GCD_PITCH] = rng.uniform(0.20, 0.49)
+                last_atk = t
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+
     else:  # smooth_aimbot_hybrid / fly_hover / nofall_spoof
         if profile == "fly_hover":
             w[:, F_ONGROUND] = 0.0
@@ -541,18 +575,20 @@ def main() -> None:
         ("idle_building", 0.06),
     ]
     cheat_profiles = [
-        ("rotation_snap_aimbot", 0.18),
-        ("automated_pathing", 0.16),
-        ("impossible_break_cadence", 0.16),
-        ("timer_speed_drift", 0.16),
-        ("smooth_aimbot_hybrid", 0.10),
-        ("fly_hover", 0.12),
-        ("nofall_spoof", 0.12),
+        ("rotation_snap_aimbot", 0.16),
+        ("automated_pathing", 0.14),
+        ("impossible_break_cadence", 0.14),
+        ("timer_speed_drift", 0.14),
+        ("smooth_aimbot_hybrid", 0.08),
+        ("fly_hover", 0.11),
+        ("nofall_spoof", 0.11),
+        ("attribute_swap_macro", 0.12),
     ]
 
     xs: list[np.ndarray] = []
     ys: list[float] = []
     profs: list[str] = []
+    is_live: list[bool] = []
 
     for prof, frac in legit_profiles:
         n = int(round(args.legit_count * frac))
@@ -560,6 +596,7 @@ def main() -> None:
             xs.append(gen_legit_window(prof, rng))
             ys.append(0.0)
             profs.append(prof)
+            is_live.append(False)
 
     for prof, frac in cheat_profiles:
         n = int(round(args.cheat_count * frac))
@@ -567,26 +604,28 @@ def main() -> None:
             xs.append(gen_cheat_window(prof, rng))
             ys.append(1.0)
             profs.append(prof)
+            is_live.append(False)
 
-    # Mix in real live-server windows (upsampled slightly if few so model respects real telemetry)
+    # Include unique live-server windows WITHOUT pre-repeating so train.py can split leak-free
+    # and upsample training-only rows.
     lxs, lys, lprofs = load_live_jsonl(args.live_dir)
     if lxs:
-        repeat = 8 if len(lxs) < 400 else 2
-        for _ in range(repeat):
-            xs.extend(lxs)
-            ys.extend(lys)
-            profs.extend(lprofs)
+        xs.extend(lxs)
+        ys.extend(lys)
+        profs.extend(lprofs)
+        is_live.extend([True] * len(lxs))
 
     X = np.stack(xs, axis=0).astype(np.float32)
     y = np.asarray(ys, dtype=np.float32)
     meta = np.asarray(profs)
+    live_mask = np.asarray(is_live, dtype=bool)
 
     perm = rng.permutation(len(y))
-    X, y, meta = X[perm], y[perm], meta[perm]
+    X, y, meta, live_mask = X[perm], y[perm], meta[perm], live_mask[perm]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(args.out, X=X, y=y, meta=meta)
-    print(f"Saved dataset to {args.out}: X={X.shape}, legit={(y==0).sum()}, cheat={(y==1).sum()}")
+    np.savez_compressed(args.out, X=X, y=y, meta=meta, is_live=live_mask)
+    print(f"Saved dataset to {args.out}: X={X.shape}, legit={(y==0).sum()}, cheat={(y==1).sum()}, live={live_mask.sum()}")
 
 
 if __name__ == "__main__":

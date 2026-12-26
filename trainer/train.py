@@ -115,14 +115,38 @@ def main() -> None:
     X = data["X"].astype(np.float32)
     y = data["y"].astype(np.float32)
     meta = data["meta"]
+    is_live = data["is_live"].astype(bool) if "is_live" in data.files else np.zeros(len(y), dtype=bool)
 
-    n = len(y)
-    n_train = int(n * 0.70)
-    n_val = int(n * 0.15)
+    rng = np.random.default_rng(args.seed)
 
-    X_train, y_train = X[:n_train], y[:n_train]
-    X_val, y_val = X[n_train:n_train + n_val], y[n_train:n_train + n_val]
-    X_test, y_test, meta_test = X[n_train + n_val:], y[n_train + n_val:], meta[n_train + n_val:]
+    # Stratified leak-free split per profile (live windows are split BEFORE any train-only upsampling)
+    train_idx, val_idx, test_idx = [], [], []
+    for prof in sorted(set(str(p) for p in meta)):
+        idx = np.where(meta == prof)[0]
+        rng.shuffle(idx)
+        nt = int(len(idx) * 0.70)
+        nv = int(len(idx) * 0.15)
+        train_idx.append(idx[:nt])
+        val_idx.append(idx[nt:nt + nv])
+        test_idx.append(idx[nt + nv:])
+
+    train_idx = np.concatenate(train_idx)
+    val_idx = np.concatenate(val_idx)
+    test_idx = np.concatenate(test_idx)
+
+    X_train, y_train = X[train_idx], y[train_idx]
+    live_train_mask = is_live[train_idx]
+    if live_train_mask.any():
+        live_count = int(live_train_mask.sum())
+        repeat = 7 if live_count < 400 else 1  # +1 original = 8x / 2x train-only weight
+        X_train = np.concatenate([X_train] + [X_train[live_train_mask]] * repeat, axis=0)
+        y_train = np.concatenate([y_train] + [y_train[live_train_mask]] * repeat, axis=0)
+        print(f"Leak-free split: upsampled {live_count} train-only live windows x{repeat + 1}")
+
+    X_val, y_val = X[val_idx], y[val_idx]
+    X_test, y_test, meta_test = X[test_idx], y[test_idx], meta[test_idx]
+    n_train = len(y_train)
+    print(f"Split sizes: train={n_train}, val={len(y_val)}, test={len(y_test)} (zero live leakage)")
 
     # Fit z-score normalization on training set only
     mean = X_train.mean(axis=(0, 1))
