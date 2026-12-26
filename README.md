@@ -1,0 +1,98 @@
+# ML Anti-Cheat
+
+A hybrid machine-learning and deterministic physics anti-cheat for **Minecraft 26.4.1** (Java 25), supporting both **PaperMC** and **Fabric** servers from a shared `core` module.
+
+It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off the main server thread via **ONNX Runtime** (with an automatic **pure-Java fallback** using `model_weights.json`), paired with deterministic physics enforcement, specialist heuristic trackers, honeypot traps, and distance-gated Anti-ESP.
+
+## Architecture
+
+| Module | Description |
+| --- | --- |
+| `core/` | Shared 64-tick × 34-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), deterministic `PhysicsState`, `BaritoneDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
+| `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS and a read-only Netty `ChannelInitializeListenerHolder` packet tap. Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
+| `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`) and jar-in-jar bundled `core` + ONNX Runtime. |
+| `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), prebuilt dataset (`dataset.npz`), synthetic/bot live telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
+
+## Features
+
+- **Async ML Behavioral Detection (`BehaviorConvGRU`):**
+  - 64-tick sliding windows with 34 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, and packet cadence.
+  - Bounded off-thread executor queue drops windows under extreme load instead of stalling the server thread.
+  - Alert-only by default (`punishment-action: NONE`), with optional `KICK` punishment, MSPT lag grace, and high-ping score scaling.
+  - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
+- **Deterministic Physics Layer (`PhysicsState`):**
+  - NoFall verification against real server block collisions (optional real fall damage enforcement).
+  - Fly / Hover / Ascend detection with optional safe-ground setback.
+  - Airborne horizontal Speed, packet Timer rate, combat Reach, and FastBreak checks.
+  - Velocity grace exemptions for explosions, wind charges, and server teleports.
+- **Specialists & Honeypots:**
+  - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
+  - `MiningBehaviorTracker` — hidden-vein X-Ray / CaveFinder heuristic (ignores cave-exposed ores and deduplicates veins).
+  - `HoneypotEspTrap` — synthetic client-side hidden bait entity behind solid walls to catch KillAura / ESP / tracers (Paper & Fabric).
+  - `HoneypotOreTrap` — targeted fake client-side bait ores for underground X-Ray detection (currently wired on Paper).
+- **Distance-Gated Anti-ESP (`AntiEspState`):**
+  - Players closer than `min-distance` (default 16 blocks) remain visible; distant occluded players are hidden with hysteresis and a hard per-update raycast budget.
+
+## Requirements
+
+- **Java:** JDK 25
+- **Minecraft:** 26.4.1
+  - PaperMC: `26.4.1.build.90-beta`
+  - Fabric: Loader `>=0.16.0` (built with `0.20.1`) + Fabric API (`0.170.1+26.4.1`)
+- **Gradle:** Installed locally (no `gradlew` wrapper is currently included)
+- **Trainer (optional):** Python 3.12 with `numpy`, `torch`, `scikit-learn`, and `onnxruntime`
+
+## Building & Testing
+
+From the repository root:
+
+```bash
+# Run core unit tests (including ONNX vs PureJava parity check)
+gradle :core:test
+
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.6.0.jar
+gradle :paper:build
+
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.6.0.jar
+gradle :fabric:build
+```
+
+> **Note:** Built JARs are ~55–56 MB because they bundle ONNX Runtime native libraries. Prebuilt binaries for tagged releases are published under GitHub Releases.
+
+## Commands
+
+Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissions on Fabric:
+
+| Command | Description |
+| --- | --- |
+| `/mlac alerts` | Toggle in-game anti-cheat alerts for yourself (console always receives alerts). |
+| `/mlac status` | Show inference backend, tracked players, total inferences, dropped windows, alerts, recorded windows, average inference time, and queue depth. |
+| `/mlac record [player] <legit\|cheat\|stop>` | Record live 64-tick telemetry windows to `recordings/<label>.jsonl` for retraining. |
+
+## Configuration
+
+- **Paper:** `paper/src/main/resources/config.yml` (copied to the plugin data folder on first run). For Paper's built-in ore obfuscation, merge [`paper/paper-world-defaults-antixray.yml`](paper/paper-world-defaults-antixray.yml) into your server's `config/paper-world-defaults.yml`.
+- **Fabric:** Configuration JSON files are created under `config/mlac/` on first launch.
+- Custom models can be supplied without rebuilding by placing `model.onnx` or `model_weights.json` inside the plugin/mod data directory.
+
+## Training Pipeline
+
+`trainer/` contains everything used to build and evaluate the model:
+
+```bash
+cd trainer
+
+# (Optional) Regenerate dataset.npz deterministically from synthetic profiles + live_recordings/
+python generate_dataset.py --out dataset.npz --live-dir live_recordings --seed 42
+
+# Train BehaviorConvGRU, evaluate held-out metrics, export model.onnx & model_weights.json
+python train.py --data dataset.npz \
+  --onnx-out ../core/src/main/resources/mlac/model.onnx \
+  --weights-out ../core/src/main/resources/mlac/model_weights.json
+```
+
+`trainer/dataset.npz` (18,036 windows, shape `[18036, 64, 34]`, `float32`) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` and `trainer/live_recordings/cheat.jsonl` (synthetic test-bot recordings generated with `RawTcpMcClient.java`).
+
+## License
+
+This project is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.

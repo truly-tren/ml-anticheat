@@ -1,0 +1,70 @@
+# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.1 Hybrid ML + Physics
+# ML model defaults to ALERT-ONLY (punishment-action: NONE).
+# Deterministic physics checks enforce real fall damage on NoFall spoofs and set back proven Fly/Speed.
+
+inference-stride: 10
+inference-threads: 2
+queue-capacity: 512
+
+thresholds:
+  alert-window-prob: 0.85
+  alert-agg-score: 0.82
+  alert-buffer: 2.5
+  punish-buffer: 12.0
+  # Options: NONE (alert-only, default) | KICK
+  punishment-action: NONE
+
+safety:
+  # Pause violation growth when smoothed server MSPT exceeds this value
+  max-mspt-grace: 75.0
+  # Slightly soften borderline scores above this latency (ms)
+  high-ping-ms: 350.0
+  high-ping-score-scale: 0.90
+  alert-cooldown-ms: 2000
+
+scoring:
+  recent-window-count: 6
+  cheat-grow-threshold: 0.78
+  legit-decay-threshold: 0.45
+  buffer-grow-scale: 12.0
+  buffer-decay-step: 0.50
+
+physics:
+  enabled: true
+  # Verify client onGround against real server block collisions & apply real fall damage
+  nofall-enabled: true
+  nofall-enforce-damage: true
+  # Instant Fly / Hover / Ascend detection + optional safe-ground setback
+  fly-enabled: true
+  enable-setback: true
+  fly-hover-min-air-ticks: 14
+  fly-hover-streak: 8
+  fly-ascend-streak: 3
+  # Blatant airborne horizontal speed check
+  speed-enabled: true
+  speed-streak: 6
+  # Instant packet timer rate check (nominal = 20 pkt/s)
+  timer-enabled: true
+  max-move-packets-per-sec: 25.0
+  # Combat reach check (minimum eye-to-AABB distance)
+  reach-enabled: true
+  max-reach: 4.1
+  max-reach-high-ping: 4.5
+  # FastBreak instant check (non-instamine solid blocks only)
+  fastbreak-enabled: true
+  min-break-ratio: 0.50
+  min-expected-break-ticks: 6.0
+  fastbreak-streak: 2
+  alert-cooldown-ms: 2000
+  max-mspt-grace: 70.0
+
+anti-esp:
+  enabled: true
+  # Players closer than min-distance are ALWAYS visible (zero corner-peek pop-in)
+  min-distance: 16.0
+  max-check-distance: 96.0
+  # Check every N ticks (5 ticks = 4 Hz)
+  check-interval-ticks: 5
+  hide-confirm-streak: 2
+  # Hard raycast cap per update so 200+ clustered players never spike MSPT
+  max-raycasts-per-update: 192

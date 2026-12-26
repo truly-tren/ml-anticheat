@@ -1,0 +1,68 @@
+package com.mlac.core;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.nio.file.Path;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+
+class CoreUnitTest {
+
+    @Test
+    void ringBufferWrapsChronologically() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "Tester", cfg);
+        st.onTeleportOrReset(0, 64, 0, 0, 0, 0);
+
+        boolean ready = false;
+        for (int t = 1; t <= 120; t++) {
+            st.onMovePacket(t * 0.2, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            ready = st.flushTick(t * 0.2, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 40f, 15f, 16);
+        }
+        assertTrue(ready || st.getFilledRows() == FeatureSchema.WINDOW_SIZE);
+        float[] win = st.copyWindow();
+        assertEquals(FeatureSchema.WINDOW_FLOATS, win.length);
+        // Most recent row should have deltaX ~ 0.2 and pingMs = 40
+        int lastRow = (FeatureSchema.WINDOW_SIZE - 1) * FeatureSchema.NUM_FEATURES;
+        assertEquals(0.2f, win[lastRow + FeatureSchema.F_DELTA_X], 1e-3f);
+        assertEquals(40f, win[lastRow + FeatureSchema.F_PING_MS], 1e-3f);
+    }
+
+    @Test
+    void scorerSuppressesHighMsptAndSingleSpike() {
+        ScoringConfig cfg = new ScoringConfig();
+        WindowScorer scorer = new WindowScorer(cfg);
+
+        // Single spike -> no alert
+        var r1 = scorer.update(0.99f, 60f, 20f, 1000L);
+        assertFalse(r1.shouldAlert());
+
+        // High MSPT lag -> decays and never alerts
+        for (int i = 0; i < 10; i++) {
+            var r = scorer.update(0.99f, 60f, 120f, 2000L + i * 500L);
+            assertFalse(r.shouldAlert());
+        }
+        assertEquals(0f, scorer.getBuffer(), 1e-4f);
+
+        // Sustained high anomaly under healthy MSPT -> alerts reliably
+        boolean alerted = false;
+        for (int i = 0; i < 8; i++) {
+            var r = scorer.update(0.98f, 45f, 15f, 10_000L + i * 1000L);
+            if (r.shouldAlert()) alerted = true;
+        }
+        assertTrue(alerted);
+    }
+
+    @Test
+    void gcdTrackerConvergesAndFlagsOffGridSnap() {
+        GcdTracker gcd = new GcdTracker();
+        float step = 0.15f; // realistic fixed sensitivity step
+        for (int i = 0; i < 30; i++) {
+            gcd.updateYaw(step * ((i % 4) + 1));
+        }
+        float onGridErr = gcd.updateYaw(step * 3);
+        float offGridErr = gcd.updateYaw(step * 3.5f);
+        assertTrue(onGridErr < 0.08f, "Expected low GCD error on-grid, got " + onGridErr);
+        assertTrue(offGridErr > 0.25f, "Expected elevated GCD error off-grid, got " + offGridErr);
+    }
+}

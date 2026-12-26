@@ -1,0 +1,10 @@
+name: MLAntiCheat
+version: '${version}'
+main: com.mlac.paper.MlAntiCheatPaper
+description: Zero-false-positive async ML behavioral anti-cheat for Minecraft 26.4.1 (PaperMC Mojang-mapped NMS)
+api-version: '26.4'
+load: POSTWORLD
+permissions:
+  mlac.admin:
+    description: Access to /mlac commands and alerts
+    default: op

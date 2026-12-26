@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""
+Hybrid synthetic + live-server dataset generator for ML Anti-Cheat (Minecraft 26.4.1).
+Matches com.mlac.core.FeatureSchema exactly: [N, 64, 34] float32.
+
+Ingests any real JSONL windows recorded from Paper/Fabric 26.4.1 via `/mlac record`
+or the raw-TCP test client harness (--live-dir <path>).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import numpy as np
+
+WINDOW_SIZE = 64
+NUM_FEATURES = 34
+
+# Feature indices matching FeatureSchema.java
+F_DX, F_DY, F_DZ, F_HSPEED, F_VACCEL = 0, 1, 2, 3, 4
+F_ONGROUND, F_LIQUID, F_CLIMB, F_GLIDE, F_VEHICLE = 5, 6, 7, 8, 9
+F_SPEED_MOD, F_JUMP_MOD, F_MFLAGS = 10, 11, 12
+
+F_DYAW, F_DPITCH, F_AVEL, F_AACCEL, F_AJERK = 13, 14, 15, 16, 17
+F_GCD_YAW, F_GCD_PITCH, F_ATK, F_ATK_INT, F_TDIST, F_TANG = 18, 19, 20, 21, 22, 23
+
+F_BRK_RATIO, F_BRK_DONE, F_BRK_CAD = 24, 25, 26
+F_PLC_SNAP, F_PLC_FLAG, F_SLOT = 27, 28, 29
+F_PING, F_MSPT, F_PKT_INT, F_PKTS_TICK = 30, 31, 32, 33
+
+
+def wrap_deg(d: np.ndarray | float) -> np.ndarray | float:
+    return (d + 180.0) % 360.0 - 180.0
+
+
+def apply_kinematics(w: np.ndarray) -> None:
+    """Fill derived kinematic columns (horizSpeed, vertAccel, angVel, angAccel, angJerk)."""
+    w[:, F_HSPEED] = np.clip(np.hypot(w[:, F_DX], w[:, F_DZ]), 0.0, 4.0)
+    prev_dy = np.concatenate([[w[0, F_DY]], w[:-1, F_DY]])
+    w[:, F_VACCEL] = np.clip(w[:, F_DY] - prev_dy, -4.0, 4.0)
+
+    w[:, F_AVEL] = np.clip(np.hypot(w[:, F_DYAW], w[:, F_DPITCH]), 0.0, 360.0)
+    prev_av = np.concatenate([[w[0, F_AVEL]], w[:-1, F_AVEL]])
+    w[:, F_AACCEL] = np.clip(w[:, F_AVEL] - prev_av, -360.0, 360.0)
+    prev_aa = np.concatenate([[w[0, F_AACCEL]], w[:-1, F_AACCEL]])
+    w[:, F_AJERK] = np.clip(w[:, F_AACCEL] - prev_aa, -720.0, 720.0)
+
+
+def apply_network(w: np.ndarray, rng: np.random.Generator, ping_lo: float, ping_hi: float, jitter_scale: float = 1.0, mspt_spike: bool = False) -> None:
+    base_ping = rng.uniform(ping_lo, ping_hi)
+    ping_noise = rng.normal(0.0, max(1.0, base_ping * 0.08 * jitter_scale), WINDOW_SIZE)
+    w[:, F_PING] = np.clip(base_ping + ping_noise, 0.0, 1000.0)
+
+    if mspt_spike and rng.random() < 0.7:
+        base_mspt = rng.uniform(35.0, 95.0)
+    else:
+        base_mspt = rng.uniform(0.5, 36.0)
+    w[:, F_MSPT] = np.clip(base_mspt + rng.normal(0.0, 2.5, WINDOW_SIZE), 0.2, 200.0)
+
+    # Normal packet delivery: ~50ms nominal, or bursty under high ping/jitter
+    pkt_int = np.full(WINDOW_SIZE, 50.0, dtype=np.float32)
+    pkts_tick = np.ones(WINDOW_SIZE, dtype=np.float32)
+
+    if base_ping > 60.0 or jitter_scale > 1.2:
+        t = 0
+        while t < WINDOW_SIZE:
+            r = rng.random()
+            if r < 0.14 * jitter_scale and t + 1 < WINDOW_SIZE:
+                # Delay burst: 0 packets on tick t, 2-3 packets arriving on next tick
+                stall = int(rng.integers(1, min(4, WINDOW_SIZE - t + 1)))
+                for k in range(stall):
+                    if t + k < WINDOW_SIZE:
+                        pkts_tick[t + k] = 0.0
+                        pkt_int[t + k] = rng.uniform(90.0, 240.0)
+                if t + stall < WINDOW_SIZE:
+                    pkts_tick[t + stall] = float(min(5, stall + 1))
+                    pkt_int[t + stall] = rng.uniform(2.0, 24.0)
+                t += stall + 1
+            else:
+                pkt_int[t] = np.clip(50.0 + rng.normal(0.0, 8.0 * jitter_scale), 12.0, 140.0)
+                pkts_tick[t] = 1.0
+                t += 1
+    else:
+        pkt_int = np.clip(50.0 + rng.normal(0.0, 4.5, WINDOW_SIZE), 32.0, 72.0)
+
+    w[:, F_PKT_INT] = pkt_int
+    w[:, F_PKTS_TICK] = pkts_tick
+
+
+def human_rotation(w: np.ndarray, rng: np.random.Generator, sens_step: float, chaos: float = 1.0) -> None:
+    """Realistic quantized mouse movement with low GCD error and natural acceleration/deceleration."""
+    yaw_counts = rng.normal(0.0, 6.0 * chaos, WINDOW_SIZE)
+    pitch_counts = rng.normal(0.0, 3.0 * chaos, WINDOW_SIZE)
+    # Smooth slightly for human hand inertia
+    kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
+    yaw_counts = np.round(np.convolve(yaw_counts, kernel, mode="same"))
+    pitch_counts = np.round(np.convolve(pitch_counts, kernel, mode="same"))
+
+    w[:, F_DYAW] = np.clip(yaw_counts * sens_step, -180.0, 180.0)
+    w[:, F_DPITCH] = np.clip(pitch_counts * sens_step, -180.0, 180.0)
+    # Real human mouse produces tiny floating-point rounding GCD error (<0.08 mostly)
+    w[:, F_GCD_YAW] = np.clip(np.abs(rng.normal(0.015, 0.025, WINDOW_SIZE)), 0.0, 0.14)
+    w[:, F_GCD_PITCH] = np.clip(np.abs(rng.normal(0.015, 0.025, WINDOW_SIZE)), 0.0, 0.14)
+
+
+def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
+    w = np.zeros((WINDOW_SIZE, NUM_FEATURES), dtype=np.float32)
+    w[:, F_ONGROUND] = 1.0
+    w[:, F_SPEED_MOD] = 1.0
+    w[:, F_ATK_INT] = 40.0
+    w[:, F_BRK_CAD] = 40.0
+
+    sens_step = float(rng.choice([0.075, 0.105, 0.15, 0.225, 0.30, 0.45]))
+    heading = rng.uniform(-np.pi, np.pi)
+
+    if profile == "walk_sprint_jump":
+        sprint = rng.random() < 0.65
+        speed = rng.uniform(0.24, 0.31) if sprint else rng.uniform(0.16, 0.22)
+        speed_amp = int(rng.choice([-1, -1, -1, 0, 1]))
+        jump_amp = int(rng.choice([-1, -1, -1, 0, 1]))
+        speed_mod = 1.0 + (0.2 * (speed_amp + 1) if speed_amp >= 0 else 0.0) + (0.3 if sprint else 0.0)
+        speed *= (1.0 + (0.2 * (speed_amp + 1) if speed_amp >= 0 else 0.0))
+        w[:, F_SPEED_MOD] = speed_mod
+        w[:, F_JUMP_MOD] = float(jump_amp + 1) if jump_amp >= 0 else 0.0
+        w[:, F_MFLAGS] = 1.0 if sprint else rng.choice([0.0, -0.5])
+
+        jump_phase = -1
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.08)
+            sp = speed * rng.uniform(0.85, 1.08)
+            if jump_phase < 0 and rng.random() < 0.08:
+                jump_phase = 0
+            if jump_phase >= 0:
+                w[t, F_ONGROUND] = 0.0
+                v0 = 0.42 + (0.1 * (jump_amp + 1) if jump_amp >= 0 else 0.0)
+                w[t, F_DY] = v0 - 0.08 * jump_phase
+                sp *= 1.15 if sprint else 1.0
+                jump_phase += 1
+                if jump_phase > 11 or w[t, F_DY] < -0.55:
+                    jump_phase = -1
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        human_rotation(w, rng, sens_step, chaos=1.0)
+        apply_network(w, rng, 15.0, 110.0, jitter_scale=1.0)
+
+    elif profile == "stairs_water_elytra_vehicle":
+        mode = rng.choice(["stairs", "water", "elytra", "vehicle", "climb"])
+        if mode == "stairs":
+            w[:, F_SPEED_MOD] = 1.3
+            w[:, F_MFLAGS] = 1.0
+            for t in range(WINDOW_SIZE):
+                sp = rng.uniform(0.20, 0.30)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                w[t, F_DY] = 0.5 if (t % 3 == 0) else 0.0
+                w[t, F_ONGROUND] = 1.0 if (t % 3 != 1) else 0.0
+            human_rotation(w, rng, sens_step, 1.1)
+        elif mode == "water":
+            w[:, F_LIQUID] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            dolphin = rng.random() < 0.3
+            w[:, F_SPEED_MOD] = 1.8 if dolphin else 1.0
+            sp_base = rng.uniform(0.22, 0.48) if dolphin else rng.uniform(0.08, 0.22)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.1)
+                w[t, F_DX] = np.cos(heading) * sp_base * rng.uniform(0.8, 1.1)
+                w[t, F_DZ] = np.sin(heading) * sp_base * rng.uniform(0.8, 1.1)
+                w[t, F_DY] = rng.normal(0.0, 0.06)
+            human_rotation(w, rng, sens_step, 0.9)
+        elif mode == "elytra":
+            w[:, F_GLIDE] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            sp_base = rng.uniform(0.65, 1.95)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.05)
+                sp = sp_base + rng.normal(0.0, 0.08)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                w[t, F_DY] = rng.uniform(-0.45, 0.35)
+            human_rotation(w, rng, sens_step, 0.8)
+        elif mode == "vehicle":
+            w[:, F_VEHICLE] = 1.0
+            w[:, F_ONGROUND] = 1.0
+            sp_base = rng.uniform(0.35, 0.95)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.04)
+                w[t, F_DX] = np.cos(heading) * sp_base * rng.uniform(0.9, 1.05)
+                w[t, F_DZ] = np.sin(heading) * sp_base * rng.uniform(0.9, 1.05)
+            human_rotation(w, rng, sens_step, 0.8)
+        else:  # climb
+            w[:, F_CLIMB] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_DY] = rng.uniform(0.08, 0.14)
+            w[:, F_DX] = rng.normal(0.0, 0.04, WINDOW_SIZE)
+            w[:, F_DZ] = rng.normal(0.0, 0.04, WINDOW_SIZE)
+            human_rotation(w, rng, sens_step, 0.9)
+        apply_network(w, rng, 20.0, 140.0, jitter_scale=1.1)
+
+    elif profile == "eff5_haste_mining":
+        # Efficiency V + Haste II: instamine or very fast legal breaks -> breakDurationRatio >= 0.95
+        human_rotation(w, rng, sens_step, 1.1)
+        last_brk = -20
+        step_cad = int(rng.integers(1, 5))
+        for t in range(WINDOW_SIZE):
+            w[t, F_DX] = rng.normal(0.0, 0.05)
+            w[t, F_DZ] = rng.normal(0.0, 0.05)
+            if t - last_brk >= max(1, step_cad + int(rng.integers(-1, 2))):
+                w[t, F_BRK_DONE] = 1.0
+                # Instamine normalizes to 1.0; regular Eff V mining ~0.95-1.35
+                w[t, F_BRK_RATIO] = 1.0 if step_cad <= 2 else rng.uniform(0.92, 1.35)
+                w[t, F_BRK_CAD] = float(min(40, t - last_brk))
+                last_brk = t
+            else:
+                w[t, F_BRK_CAD] = float(min(40, t - last_brk))
+            if rng.random() < 0.06:
+                w[t, F_SLOT] = float(rng.integers(1, 3))
+        apply_network(w, rng, 15.0, 150.0, jitter_scale=1.0)
+
+    elif profile == "chaotic_mouse_flicks":
+        # Wild fast human flicks (high vel/accel/jerk!) but strictly on-grid GCD and organic overshoot
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        for t in range(WINDOW_SIZE):
+            sp = rng.uniform(0.18, 0.30)
+            w[t, F_DX] = np.cos(heading + 0.05 * np.sin(t / 4.0)) * sp
+            w[t, F_DZ] = np.sin(heading + 0.05 * np.sin(t / 4.0)) * sp
+        human_rotation(w, rng, sens_step, chaos=2.2)
+        # Inject 2-5 big organic flicks with deceleration tails
+        for _ in range(int(rng.integers(2, 6))):
+            idx = int(rng.integers(3, WINDOW_SIZE - 4))
+            mag_y = float(rng.choice([-1.0, 1.0]) * rng.uniform(25.0, 110.0))
+            mag_p = float(rng.uniform(-35.0, 35.0))
+            mag_y = round(mag_y / sens_step) * sens_step
+            mag_p = round(mag_p / sens_step) * sens_step
+            w[idx, F_DYAW] = np.clip(mag_y * 0.65, -180.0, 180.0)
+            w[idx + 1, F_DYAW] = np.clip(mag_y * 0.25, -180.0, 180.0)
+            w[idx + 2, F_DYAW] = np.clip(-mag_y * 0.08, -180.0, 180.0)  # human overshoot correction
+            w[idx, F_DPITCH] = np.clip(mag_p * 0.7, -180.0, 180.0)
+            w[idx + 1, F_DPITCH] = np.clip(mag_p * 0.3, -180.0, 180.0)
+            w[idx:idx + 3, F_GCD_YAW] = rng.uniform(0.0, 0.08, 3)
+            w[idx:idx + 3, F_GCD_PITCH] = rng.uniform(0.0, 0.08, 3)
+        # Occasional legit attacks with realistic human angle error
+        last_atk = -20
+        for t in range(WINDOW_SIZE):
+            if t - last_atk >= int(rng.integers(9, 17)) and rng.random() < 0.35:
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(1.8, 3.2)
+                w[t, F_TANG] = rng.uniform(3.5, 22.0)
+                last_atk = t
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+        apply_network(w, rng, 15.0, 180.0, jitter_scale=1.2)
+
+    elif profile == "high_ping_jitter":
+        # CRITICAL: 50-250ms simulated jitter (plus lag bursts & MSPT spikes) with normal gameplay!
+        sprint = rng.random() < 0.7
+        w[:, F_SPEED_MOD] = 1.3 if sprint else 1.0
+        w[:, F_MFLAGS] = 1.0 if sprint else 0.0
+        human_rotation(w, rng, sens_step, 1.3)
+        apply_network(w, rng, 55.0, 290.0, jitter_scale=2.2, mspt_spike=True)
+        for t in range(WINDOW_SIZE):
+            pkts = w[t, F_PKTS_TICK]
+            if pkts == 0:
+                w[t, F_DX] = 0.0
+                w[t, F_DZ] = 0.0
+            else:
+                # Delayed packet burst carries slightly larger per-tick displacement (catch-up),
+                # which MUST be recognized as legit when pkts_tick > 1 & ping is high!
+                sp = (rng.uniform(0.20, 0.30) if sprint else rng.uniform(0.14, 0.22)) * min(3.0, pkts)
+                heading += rng.normal(0.0, 0.09)
+                w[t, F_DX] = np.clip(np.cos(heading) * sp, -1.2, 1.2)
+                w[t, F_DZ] = np.clip(np.sin(heading) * sp, -1.2, 1.2)
+        if rng.random() < 0.4:
+            # Also include normal mining/building under high ping
+            last_brk = -20
+            for t in range(WINDOW_SIZE):
+                if t - last_brk >= int(rng.integers(6, 14)):
+                    w[t, F_BRK_DONE] = 1.0
+                    w[t, F_BRK_RATIO] = rng.uniform(0.88, 1.65)
+                    last_brk = t
+                w[t, F_BRK_CAD] = float(min(40, t - last_brk))
+
+    elif profile == "legit_pvp_combat":
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        human_rotation(w, rng, sens_step, 1.4)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.16)
+            sp = rng.uniform(0.18, 0.30)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        last_atk = -15
+        for t in range(WINDOW_SIZE):
+            if t - last_atk >= int(rng.integers(8, 16)):
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(1.6, 3.3)
+                w[t, F_TANG] = rng.uniform(2.5, 19.0)
+                last_atk = t
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+            if rng.random() < 0.08:
+                w[t, F_SLOT] = 1.0
+        apply_network(w, rng, 15.0, 190.0, jitter_scale=1.3)
+
+    else:
+        # idle / building / placing blocks
+        human_rotation(w, rng, sens_step, 0.9)
+        for t in range(WINDOW_SIZE):
+            w[t, F_DX] = rng.normal(0.0, 0.04)
+            w[t, F_DZ] = rng.normal(0.0, 0.04)
+            if rng.random() < 0.15:
+                w[t, F_PLC_FLAG] = 1.0
+                w[t, F_PLC_SNAP] = rng.uniform(1.0, 18.0)
+            if rng.random() < 0.07:
+                w[t, F_SLOT] = float(rng.integers(1, 3))
+        apply_network(w, rng, 15.0, 160.0, jitter_scale=1.1)
+
+    apply_kinematics(w)
+    return w
+
+
+def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
+    w = np.zeros((WINDOW_SIZE, NUM_FEATURES), dtype=np.float32)
+    w[:, F_ONGROUND] = 1.0
+    w[:, F_SPEED_MOD] = 1.0
+    w[:, F_ATK_INT] = 40.0
+    w[:, F_BRK_CAD] = 40.0
+    heading = rng.uniform(-np.pi, np.pi)
+
+    if profile == "rotation_snap_aimbot":
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 15.0, 160.0, jitter_scale=1.0)
+        for t in range(WINDOW_SIZE):
+            sp = rng.uniform(0.22, 0.30)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        # Robotic off-GCD snaps toward target + exact attack cadence + razor-tight target angle
+        cadence = int(rng.choice([9, 10, 11, 12]))
+        last_atk = -cadence
+        for t in range(WINDOW_SIZE):
+            if t % cadence == 0:
+                w[t, F_DYAW] = float(rng.choice([-1.0, 1.0]) * rng.uniform(35.0, 165.0))
+                w[t, F_DPITCH] = float(rng.uniform(-45.0, 45.0))
+                w[t, F_GCD_YAW] = rng.uniform(0.26, 0.49)
+                w[t, F_GCD_PITCH] = rng.uniform(0.22, 0.49)
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(2.5, 4.3)
+                w[t, F_TANG] = rng.uniform(0.05, 1.1)
+                last_atk = t
+            else:
+                w[t, F_DYAW] = rng.normal(0.0, 0.25)
+                w[t, F_DPITCH] = rng.normal(0.0, 0.15)
+                w[t, F_GCD_YAW] = rng.uniform(0.18, 0.48)
+                w[t, F_GCD_PITCH] = rng.uniform(0.18, 0.48)
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+
+    elif profile == "automated_pathing":
+        # Baritone-style: robotic constant speed, quantized exact cardinal/linear rotations
+        # Cover BOTH learned GCD (0.25..0.48) and unlearned GCD (0.0 on fresh join / >5 deg/t turns)
+        sp = rng.uniform(0.21, 0.29)
+        w[:, F_SPEED_MOD] = rng.choice([1.0, 1.3])
+        w[:, F_MFLAGS] = rng.choice([0.0, 1.0])
+        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.0)
+        gcd_visible = rng.random() < 0.5
+        yaw_rate = float(rng.choice([-1.0, 1.0]) * rng.uniform(2.5, 14.0))
+        period = int(rng.choice([20, 24, 30, 40, 64]))
+        sweep_len = int(rng.integers(6, min(14, period - 4)))
+        for t in range(WINDOW_SIZE):
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+            phase = t % period
+            if phase < sweep_len:
+                w[t, F_DYAW] = yaw_rate  # perfectly constant angular step
+                w[t, F_DPITCH] = 0.0
+                w[t, F_GCD_YAW] = rng.uniform(0.26, 0.48) if gcd_visible else 0.0
+            elif phase == sweep_len:
+                w[t, F_DYAW] = float(rng.choice([-90.0, 90.0, 45.0, -45.0]))
+                w[t, F_GCD_YAW] = rng.uniform(0.28, 0.49) if gcd_visible else 0.0
+            else:
+                w[t, F_DYAW] = 0.0
+                w[t, F_DPITCH] = 0.0
+                w[t, F_GCD_YAW] = 0.0
+
+    elif profile == "impossible_break_cadence":
+        # FastBreak / Nuker: breakDurationRatio well below expected (0.04-0.58) with rapid snapped breaks
+        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.0)
+        gcd_visible = rng.random() < 0.5
+        cad = int(rng.integers(1, 5))
+        last_brk = -cad
+        for t in range(WINDOW_SIZE):
+            w[t, F_DX] = rng.normal(0.0, 0.02)
+            w[t, F_DZ] = rng.normal(0.0, 0.02)
+            if t - last_brk >= cad:
+                w[t, F_BRK_DONE] = 1.0
+                w[t, F_BRK_RATIO] = rng.uniform(0.04, 0.56)  # impossibly fast vs tool/enchant expectation!
+                w[t, F_BRK_CAD] = float(cad)
+                w[t, F_DYAW] = rng.uniform(-75.0, 75.0)
+                w[t, F_DPITCH] = rng.uniform(-45.0, 45.0)
+                w[t, F_GCD_YAW] = rng.uniform(0.20, 0.48) if gcd_visible else 0.0
+                if rng.random() < 0.4:
+                    w[t, F_PLC_FLAG] = 1.0
+                    w[t, F_PLC_SNAP] = rng.uniform(30.0, 120.0)
+                last_brk = t
+            else:
+                w[t, F_BRK_CAD] = float(min(40, t - last_brk))
+
+    elif profile == "timer_speed_drift":
+        # Sustained timer acceleration (1.15x - 1.75x) OR illegal speed without potion/elytra/vehicle
+        mode = rng.choice(["timer", "speed", "both"])
+        base_ping = rng.uniform(15.0, 140.0)
+        w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, 4.0, WINDOW_SIZE), 5.0, 1000.0)
+        w[:, F_MSPT] = np.clip(rng.uniform(10.0, 32.0) + rng.normal(0.0, 2.0, WINDOW_SIZE), 5.0, 200.0)
+
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+
+        if mode in ("timer", "both"):
+            factor = rng.uniform(1.16, 1.85)
+            w[:, F_PKT_INT] = np.clip((50.0 / factor) + rng.normal(0.0, 1.8, WINDOW_SIZE), 15.0, 45.0)
+            w[:, F_PKTS_TICK] = np.clip(factor + rng.normal(0.0, 0.12, WINDOW_SIZE), 1.12, 3.0)
+        else:
+            w[:, F_PKT_INT] = np.clip(50.0 + rng.normal(0.0, 3.5, WINDOW_SIZE), 35.0, 65.0)
+            w[:, F_PKTS_TICK] = 1.0
+
+        if mode in ("speed", "both"):
+            sp = rng.uniform(0.42, 0.98)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.05)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+        else:
+            sp = rng.uniform(0.22, 0.31)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.06)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+        sens = 0.15
+        human_rotation(w, rng, sens, 1.0)
+
+    else:  # smooth_aimbot_hybrid / fly_hover / nofall_spoof
+        if profile == "fly_hover":
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_SPEED_MOD] = 1.0
+            apply_network(w, rng, 0.0, 240.0, jitter_scale=1.2)
+            mode = rng.choice(["hover", "ascend", "glide"])
+            sp = rng.uniform(0.0, 0.45)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.04)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                if mode == "hover":
+                    w[t, F_DY] = rng.normal(0.0, 0.015)
+                elif mode == "ascend":
+                    w[t, F_DY] = rng.uniform(0.10, 0.42)
+                else:
+                    w[t, F_DY] = rng.uniform(-0.05, 0.02)
+            human_rotation(w, rng, 0.15, 0.8)
+        elif profile == "nofall_spoof":
+            # Spoofed onGround=1 while continuously falling downward (dy < -0.15)
+            w[:, F_ONGROUND] = 1.0
+            w[:, F_SPEED_MOD] = 1.0
+            apply_network(w, rng, 0.0, 240.0, jitter_scale=1.2)
+            sp = rng.uniform(0.02, 0.25)
+            for t in range(WINDOW_SIZE):
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                w[t, F_DY] = rng.uniform(-1.8, -0.22)
+                if rng.random() < 0.15:
+                    w[t, F_ONGROUND] = 0.0  # flicker NoFall pattern
+            human_rotation(w, rng, 0.15, 0.9)
+        else:
+            w[:, F_SPEED_MOD] = 1.3
+            w[:, F_MFLAGS] = 1.0
+            apply_network(w, rng, 15.0, 150.0, jitter_scale=1.0)
+            for t in range(WINDOW_SIZE):
+                sp = rng.uniform(0.22, 0.30)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                # Smooth but unnaturally GCD-violating lock-on
+                w[t, F_DYAW] = 8.0 * np.sin(t / 3.0) + rng.normal(0.0, 0.4)
+                w[t, F_DPITCH] = 2.5 * np.cos(t / 4.0)
+                w[t, F_GCD_YAW] = rng.uniform(0.25, 0.49)
+                w[t, F_GCD_PITCH] = rng.uniform(0.25, 0.49)
+                if t % 10 == 0:
+                    w[t, F_ATK] = 1.0
+                    w[t, F_TDIST] = rng.uniform(2.5, 3.8)
+                    w[t, F_TANG] = rng.uniform(0.1, 1.2)
+                w[t, F_ATK_INT] = float(t % 10)
+
+    apply_kinematics(w)
+    return w
+
+
+def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float], list[str]]:
+    xs, ys, profs = [], [], []
+    if live_dir is None or not live_dir.exists():
+        return xs, ys, profs
+    for fname, default_label, prof_name in [
+        ("legit.jsonl", 0.0, "live_legit"),
+        ("cheat.jsonl", 1.0, "live_cheat"),
+    ]:
+        p = live_dir / fname
+        if not p.is_file():
+            continue
+        count = 0
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                arr = np.asarray(obj["window"], dtype=np.float32)
+                if arr.size != WINDOW_SIZE * NUM_FEATURES:
+                    continue
+                xs.append(arr.reshape(WINDOW_SIZE, NUM_FEATURES))
+                ys.append(float(obj.get("label", default_label)))
+                profs.append(obj.get("profile", prof_name))
+                count += 1
+        print(f"Loaded {count} live windows from {p}")
+    return xs, ys, profs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", type=Path, default=Path("dataset.npz"))
+    parser.add_argument("--live-dir", type=Path, default=Path("live_recordings"))
+    parser.add_argument("--legit-count", type=int, default=7000)
+    parser.add_argument("--cheat-count", type=int, default=4500)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    rng = np.random.default_rng(args.seed)
+
+    legit_profiles = [
+        ("walk_sprint_jump", 0.22),
+        ("stairs_water_elytra_vehicle", 0.16),
+        ("eff5_haste_mining", 0.14),
+        ("chaotic_mouse_flicks", 0.14),
+        ("high_ping_jitter", 0.20),
+        ("legit_pvp_combat", 0.08),
+        ("idle_building", 0.06),
+    ]
+    cheat_profiles = [
+        ("rotation_snap_aimbot", 0.18),
+        ("automated_pathing", 0.16),
+        ("impossible_break_cadence", 0.16),
+        ("timer_speed_drift", 0.16),
+        ("smooth_aimbot_hybrid", 0.10),
+        ("fly_hover", 0.12),
+        ("nofall_spoof", 0.12),
+    ]
+
+    xs: list[np.ndarray] = []
+    ys: list[float] = []
+    profs: list[str] = []
+
+    for prof, frac in legit_profiles:
+        n = int(round(args.legit_count * frac))
+        for _ in range(n):
+            xs.append(gen_legit_window(prof, rng))
+            ys.append(0.0)
+            profs.append(prof)
+
+    for prof, frac in cheat_profiles:
+        n = int(round(args.cheat_count * frac))
+        for _ in range(n):
+            xs.append(gen_cheat_window(prof, rng))
+            ys.append(1.0)
+            profs.append(prof)
+
+    # Mix in real live-server windows (upsampled slightly if few so model respects real telemetry)
+    lxs, lys, lprofs = load_live_jsonl(args.live_dir)
+    if lxs:
+        repeat = 8 if len(lxs) < 400 else 2
+        for _ in range(repeat):
+            xs.extend(lxs)
+            ys.extend(lys)
+            profs.extend(lprofs)
+
+    X = np.stack(xs, axis=0).astype(np.float32)
+    y = np.asarray(ys, dtype=np.float32)
+    meta = np.asarray(profs)
+
+    perm = rng.permutation(len(y))
+    X, y, meta = X[perm], y[perm], meta[perm]
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(args.out, X=X, y=y, meta=meta)
+    print(f"Saved dataset to {args.out}: X={X.shape}, legit={(y==0).sum()}, cheat={(y==1).sum()}")
+
+
+if __name__ == "__main__":
+    main()

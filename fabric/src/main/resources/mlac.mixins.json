@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "com.mlac.fabric.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "ServerGamePacketListenerImplMixin",
+    "ServerCommonPacketListenerImplMixin",
+    "ServerPlayerVisibilityMixin",
+    "ChunkMapAccessor",
+    "TrackedEntityMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

@@ -1,0 +1,60 @@
+# Copy this block into your PaperMC 26.4.1 server's:
+#   config/paper-world-defaults.yml
+#
+# In engine-mode 2, Paper obfuscates every unexposed valuable block AND sprays fake
+# random ores/chests/spawners into solid stone/deepslate/netherrack before sending chunks.
+# Client-side X-Ray mods see an unusable wall of fake ores.
+#
+# Also remember:
+#   - Never expose /seed (and set custom feature-seed values) to block seed-cracking mods.
+#   - MLAntiCheat v1.3 adds Anti-ESP (hides distant players behind solid walls) and keeps
+#     the hidden-vein X-Ray & Baritone behavioral specialists running as a backup layer.
+
+anticheat:
+  anti-xray:
+    enabled: true
+    engine-mode: 2
+    max-block-height: 256
+    update-radius: 2
+    lava-obscures: false
+    use-permission: false
+    hidden-blocks:
+      - copper_ore
+      - deepslate_copper_ore
+      - raw_copper_block
+      - gold_ore
+      - deepslate_gold_ore
+      - nether_gold_ore
+      - iron_ore
+      - deepslate_iron_ore
+      - raw_iron_block
+      - coal_ore
+      - deepslate_coal_ore
+      - lapis_ore
+      - deepslate_lapis_ore
+      - redstone_ore
+      - deepslate_redstone_ore
+      - diamond_ore
+      - deepslate_diamond_ore
+      - emerald_ore
+      - deepslate_emerald_ore
+      - ancient_debris
+      - nether_quartz_ore
+      - chest
+      - trapped_chest
+      - barrel
+      - ender_chest
+      - spawner
+      - obsidian
+      - mossy_cobblestone
+      - budding_amethyst
+      - reinforced_deepslate
+      - shulker_box
+    replacement-blocks:
+      - stone
+      - deepslate
+      - tuff
+      - netherrack
+      - blackstone
+      - basalt
+      - oak_planks

@@ -1,0 +1,533 @@
+package com.mlac.fabric;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.mlac.core.AlertEvent;
+import com.mlac.core.AntiEspState;
+import com.mlac.core.AsyncAntiCheatEngine;
+import com.mlac.core.HoneypotEspTrap;
+import com.mlac.core.InferenceEngine;
+import com.mlac.core.MiningBehaviorTracker;
+import com.mlac.core.ModelLoader;
+import com.mlac.core.PhysicsConfig;
+import com.mlac.core.PhysicsState;
+import com.mlac.core.PlayerTelemetryState;
+import com.mlac.core.ScoringConfig;
+import com.mlac.core.TargetMath;
+import com.mojang.brigadier.Command;
+import net.minecraft.commands.arguments.StringArgument;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.Permissions;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Fabric 26.4.1 server-side ML Behavioral Anti-Cheat mod.
+ * Shares the exact same 64-tick feature tensors, ScoringConfig, and embedded model.onnx as Paper.
+ */
+public final class MlAntiCheatFabric implements ModInitializer {
+    public static final String MOD_ID = "mlac";
+    public static final Logger LOGGER = LoggerFactory.getLogger("MLAntiCheat");
+
+    private static AsyncAntiCheatEngine ENGINE;
+    private static ScoringConfig CONFIG;
+    private static PhysicsConfig PHYSICS_CONFIG;
+    private static AntiEspState ANTI_ESP;
+    private static int ANTI_ESP_TICK_COUNTER = 0;
+    private static MinecraftServer SERVER;
+    private static final Set<UUID> ALERT_SUBSCRIBERS = ConcurrentHashMap.newKeySet();
+
+    public static AsyncAntiCheatEngine getEngine() {
+        return ENGINE;
+    }
+
+    public static PhysicsConfig getPhysicsConfig() {
+        return PHYSICS_CONFIG;
+    }
+
+    public static AntiEspState getAntiEsp() {
+        return ANTI_ESP;
+    }
+
+    @Override
+    public void onInitialize() {
+        Path dataDir = FabricLoader.getInstance().getConfigDir().resolve("mlac");
+        CONFIG = loadOrCreateConfig(dataDir);
+        PHYSICS_CONFIG = loadOrCreatePhysicsConfig(dataDir);
+        ANTI_ESP = loadOrCreateAntiEspConfig(dataDir);
+
+        InferenceEngine model = ModelLoader.load(
+            dataDir,
+            MlAntiCheatFabric.class.getClassLoader(),
+            LOGGER::info
+        );
+
+        ENGINE = new AsyncAntiCheatEngine(
+            model,
+            CONFIG,
+            dataDir,
+            LOGGER::warn,
+            MlAntiCheatFabric::handleAlert,
+            MlAntiCheatFabric::handlePunish
+        );
+
+        ServerLifecycleEvents.SERVER_STARTED.register(srv -> SERVER = srv);
+        ServerLifecycleEvents.SERVER_STOPPING.register(srv -> {
+            if (ENGINE != null) ENGINE.close();
+            SERVER = null;
+        });
+
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            ServerPlayer sp = handler.player;
+            PlayerTelemetryState st = ENGINE.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
+            st.onTeleportOrReset(sp.getX(), sp.getY(), sp.getZ(), sp.getYRot(), sp.getXRot(), 40);
+            if (sp.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
+                ALERT_SUBSCRIBERS.add(sp.getUUID());
+            }
+        });
+
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            UUID id = handler.player.getUUID();
+            ALERT_SUBSCRIBERS.remove(id);
+            if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
+            ENGINE.remove(id);
+        });
+
+        ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
+            PlayerTelemetryState st = ENGINE.getOrCreate(newPlayer.getUUID(), newPlayer.getGameProfile().name());
+            st.onTeleportOrReset(newPlayer.getX(), newPlayer.getY(), newPlayer.getZ(), newPlayer.getYRot(), newPlayer.getXRot(), 40);
+        });
+
+        ServerTickEvents.END_SERVER_TICK.register(MlAntiCheatFabric::tickAllPlayers);
+
+        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+            dispatcher.register(
+                Commands.literal("mlac")
+                    .requires(Commands.hasPermission(new PermissionCheck.Require(Permissions.COMMANDS_GAMEMASTER)))
+                    .then(Commands.literal("alerts").executes(ctx -> {
+                        ServerPlayer sp = ctx.getSource().getPlayer();
+                        if (sp != null) {
+                            UUID id = sp.getUUID();
+                            if (ALERT_SUBSCRIBERS.remove(id)) {
+                                ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Alerts disabled."), false);
+                            } else {
+                                ALERT_SUBSCRIBERS.add(id);
+                                ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Alerts enabled."), false);
+                            }
+                        } else {
+                            ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Console always receives alerts."), false);
+                        }
+                        return Command.SINGLE_SUCCESS;
+                    }))
+                    .then(Commands.literal("record")
+                        .then(Commands.argument("mode", StringArgument.word())
+                            .executes(ctx -> {
+                                ServerPlayer sp = ctx.getSource().getPlayer();
+                                if (sp == null) {
+                                    ctx.getSource().sendFailure(Component.literal("[MLAC] Usage: /mlac record <player> <legit|cheat|stop>"));
+                                    return 0;
+                                }
+                                String mode = StringArgument.getString(ctx, "mode").toLowerCase(Locale.ROOT);
+                                return setRecording(ctx.getSource(), sp, mode);
+                            })
+                            .then(Commands.argument("target", StringArgument.word())
+                                .executes(ctx -> {
+                                    String first = StringArgument.getString(ctx, "mode");
+                                    String second = StringArgument.getString(ctx, "target").toLowerCase(Locale.ROOT);
+                                    ServerPlayer target = ctx.getSource().getServer().getPlayerList().getPlayerByName(first);
+                                    if (target == null) {
+                                        ctx.getSource().sendFailure(Component.literal("[MLAC] Player not found: " + first));
+                                        return 0;
+                                    }
+                                    return setRecording(ctx.getSource(), target, second);
+                                }))))
+                    .then(Commands.literal("status").executes(ctx -> {
+                        AsyncAntiCheatEngine.StatusSnapshot s = ENGINE.status();
+                        float mspt = SERVER != null ? SERVER.getCurrentSmoothedTickTime() : 0f;
+                        String msg = String.format(
+                            Locale.ROOT,
+                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s",
+                            s.backend(), s.trackedPlayers(), s.inferencesRun(), s.droppedWindows(),
+                            s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.queueDepth(),
+                            mspt, ANTI_ESP != null ? ANTI_ESP.totalHiddenPairs() : 0,
+                            CONFIG.isPunishEnabled() ? "PUNISH(" + CONFIG.punishmentAction + ")" : "ALERT-ONLY"
+                        );
+                        ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+                        return Command.SINGLE_SUCCESS;
+                    }))
+            );
+        });
+
+        LOGGER.info("MLAntiCheat Fabric enabled (backend={}, mode={})",
+            model.backendName(), CONFIG.isPunishEnabled() ? CONFIG.punishmentAction : "ALERT-ONLY");
+    }
+
+    private static void tickAllPlayers(MinecraftServer server) {
+        if (ENGINE == null) return;
+        float mspt = server.getCurrentSmoothedTickTime();
+        int stride = CONFIG.inferenceStride;
+
+        for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
+            GameType gt = sp.gameMode.getGameModeForPlayer();
+            if (gt == GameType.CREATIVE || gt == GameType.SPECTATOR) {
+                continue;
+            }
+            PlayerTelemetryState st = ENGINE.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
+
+            int speedAmp = ampOf(sp.getEffect(MobEffects.SPEED));
+            int slowAmp = ampOf(sp.getEffect(MobEffects.SLOWNESS));
+            int jumpAmp = ampOf(sp.getEffect(MobEffects.JUMP_BOOST));
+            boolean dolphin = sp.getEffect(MobEffects.DOLPHINS_GRACE) != null;
+            boolean levitation = sp.getEffect(MobEffects.LEVITATION) != null;
+            boolean slowFalling = sp.getEffect(MobEffects.SLOW_FALLING) != null;
+            boolean inLiquid = sp.isInWater() || sp.isInLava();
+            boolean onClimbable = sp.onClimbable();
+            boolean isGliding = sp.isFallFlying() || sp.isAutoSpinAttack();
+            boolean isVehicle = sp.isPassenger();
+            boolean inSpecialBlock = sp.getInBlockState().is(Blocks.COBWEB)
+                || sp.getInBlockState().is(Blocks.POWDER_SNOW)
+                || sp.getInBlockState().is(Blocks.SCAFFOLDING);
+            BlockState onBlock = sp.getBlockStateOn();
+            boolean onBounceOrSticky = onBlock.is(Blocks.SLIME_BLOCK)
+                || onBlock.is(Blocks.HONEY_BLOCK)
+                || onBlock.is(BlockTags.BEDS);
+            boolean allowFlight = sp.getAbilities().mayfly || sp.getAbilities().flying;
+            float speedMod = TargetMath.speedModifier(speedAmp, slowAmp, sp.isSprinting(), dolphin);
+            float jumpMod = jumpAmp >= 0 ? (jumpAmp + 1f) : 0f;
+            float pingMs = sp.connection.latency();
+
+            if (inSpecialBlock || onBounceOrSticky) {
+                st.getPhysics().grantGrace(18);
+            }
+
+            // Deterministic server-verified ground check (defeats NoFall & catches Fly/Hover immediately)
+            ServerLevel level = sp.level();
+            AABB groundProbe = sp.getBoundingBox().inflate(0.25, 0.0, 0.25).move(0.0, -0.55, 0.0);
+            boolean serverGround = !level.noCollision(sp, groundProbe);
+            boolean clientGround = st.getLastClientOnGround();
+            long nowMs = System.currentTimeMillis();
+            PhysicsState.CheckAction act = st.getPhysics().tick(
+                PHYSICS_CONFIG,
+                sp.getX(), sp.getY(), sp.getZ(),
+                clientGround, serverGround,
+                inLiquid, onClimbable, isGliding, isVehicle,
+                allowFlight, levitation, slowFalling,
+                speedAmp, jumpAmp,
+                sp.hurtTime > 0,
+                pingMs, mspt,
+                nowMs
+            );
+            if (act.alertDetail() != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), act.alertDetail(), pingMs, mspt);
+            }
+            if (act.enforceFallDistance() > 0.0) {
+                sp.causeFallDamage(act.enforceFallDistance(), 1.0f, level.damageSources().fall());
+            }
+            if (act.setback()) {
+                sp.teleportTo(act.setbackX(), act.setbackY(), act.setbackZ());
+                st.getPhysics().grantGrace(10);
+            }
+
+            // Baritone / automated pathing specialist
+            double hSpeed = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
+            String baritoneAlert = st.getBaritoneDetector().tick(
+                sp.getX(), sp.getZ(), sp.getYRot(), sp.getXRot(),
+                Math.max(hSpeed, Math.hypot(sp.getX() - sp.xo, sp.getZ() - sp.zo)),
+                serverGround, inLiquid, isGliding, isVehicle, nowMs
+            );
+            if (baritoneAlert != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), baritoneAlert, pingMs, mspt);
+            }
+
+            // Zero-lag Honeypot ESP / KillAura bait entity (strictly behind solid walls)
+            tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt);
+
+            boolean ready = st.flushTick(
+                sp.getX(), sp.getY(), sp.getZ(),
+                sp.getYRot(), sp.getXRot(),
+                clientGround,
+                inLiquid, onClimbable, isGliding, isVehicle,
+                sp.isSprinting(),
+                sp.isShiftKeyDown(),
+                speedMod, jumpMod,
+                pingMs, mspt,
+                stride
+            );
+            if (ready) {
+                ENGINE.submitWindow(st, st.copyWindow(), pingMs, mspt);
+            }
+        }
+
+        // Distance-gated Anti-ESP via vanilla broadcastToPlayer + TrackedEntity.updatePlayer
+        if (ANTI_ESP != null && ANTI_ESP.enabled && ++ANTI_ESP_TICK_COUNTER >= Math.max(1, ANTI_ESP.checkIntervalTicks)) {
+            ANTI_ESP_TICK_COUNTER = 0;
+            updateAntiEsp(server);
+        }
+    }
+
+    private static int ESP_VIEWER_CURSOR = 0;
+    private static final java.util.Map<ServerLevel, java.util.Map<Long, java.util.List<ServerPlayer>>> ESP_GRIDS = new java.util.HashMap<>();
+
+    private static void updateAntiEsp(MinecraftServer server) {
+        var players = server.getPlayerList().getPlayers();
+        int n = players.size();
+        if (n < 2) return;
+
+        final double cellSize = 32.0;
+        double maxDist = ANTI_ESP.maxCheckDistance;
+        double maxSq = maxDist * maxDist;
+        double minSq = ANTI_ESP.minDistance * ANTI_ESP.minDistance;
+        int cellRadius = (int) Math.ceil(maxDist / cellSize);
+
+        // Reuse pooled spatial grid buckets (zero per-check map/list churn)
+        for (var worldMap : ESP_GRIDS.values()) {
+            for (var bucket : worldMap.values()) bucket.clear();
+        }
+        for (int i = 0; i < n; i++) {
+            ServerPlayer sp = players.get(i);
+            long key = AntiEspState.cellKey(sp.getX(), sp.getZ(), cellSize);
+            ESP_GRIDS.computeIfAbsent(sp.level(), k -> new java.util.HashMap<>())
+                .computeIfAbsent(key, k -> new java.util.ArrayList<>(4))
+                .add(sp);
+        }
+
+        int rayBudget = Math.max(8, ANTI_ESP.maxRaycastsPerUpdate);
+        int start = ESP_VIEWER_CURSOR % n;
+        for (int idx = 0; idx < n && rayBudget > 0; idx++) {
+            int vi = (start + idx) % n;
+            ServerPlayer viewer = players.get(vi);
+            GameType vgt = viewer.gameMode.getGameModeForPlayer();
+            boolean viewerExempt = (vgt == GameType.CREATIVE || vgt == GameType.SPECTATOR);
+            Vec3 vEye = viewer.getEyePosition();
+            ServerLevel vLevel = viewer.level();
+            var worldGrid = ESP_GRIDS.get(vLevel);
+            if (worldGrid == null) continue;
+
+            int vcx = (int) Math.floor(viewer.getX() / cellSize);
+            int vcz = (int) Math.floor(viewer.getZ() / cellSize);
+
+            for (int dx = -cellRadius; dx <= cellRadius && rayBudget > 0; dx++) {
+                for (int dz = -cellRadius; dz <= cellRadius && rayBudget > 0; dz++) {
+                    long ckey = (((long) (vcx + dx)) << 32) | ((vcz + dz) & 0xFFFFFFFFL);
+                    var bucket = worldGrid.get(ckey);
+                    if (bucket == null) continue;
+                    for (ServerPlayer target : bucket) {
+                        if (viewer == target) continue;
+                        double distSq = viewer.distanceToSqr(target);
+                        boolean occluded = false;
+                        if (!viewerExempt && distSq > minSq && distSq <= maxSq) {
+                            rayBudget--;
+                            Vec3 tEye = target.getEyePosition();
+                            Vec3 tFeet = new Vec3(target.getX(), target.getY() + 0.3, target.getZ());
+                            boolean eyeBlocked = vLevel.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, viewer)).getType() == HitResult.Type.BLOCK;
+                            boolean feetBlocked = eyeBlocked && vLevel.clip(new ClipContext(vEye, tFeet, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, viewer)).getType() == HitResult.Type.BLOCK;
+                            occluded = eyeBlocked && feetBlocked;
+                        }
+                        AntiEspState.Transition tr = ANTI_ESP.update(viewer.getUUID(), target.getUUID(), distSq, occluded);
+                        if (tr != AntiEspState.Transition.NO_CHANGE) {
+                            Object te = ((com.mlac.fabric.mixin.ChunkMapAccessor) vLevel.getChunkSource().chunkMap)
+                                .mlac$getEntityMap().get(target.getId());
+                            if (te instanceof TrackedEntityAccess access) {
+                                access.mlac$updatePlayer(viewer);
+                            }
+                        }
+                    }
+                }
+            }
+            ESP_VIEWER_CURSOR = (vi + 1) % n;
+        }
+    }
+
+    private static void tickHoneypotEsp(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap, long nowMs, float pingMs, float mspt) {
+        int expiredId = trap.pollExpired(nowMs);
+        if (expiredId >= 0) {
+            sp.connection.send(new ClientboundRemoveEntitiesPacket(expiredId));
+        }
+        if (trap.isActive()) {
+            Vec3 eye = sp.getEyePosition();
+            String alert = trap.onTickAim(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot());
+            if (alert != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), alert, pingMs, mspt);
+            }
+            return;
+        }
+        if (ANTI_ESP == null || !ANTI_ESP.enabled || !trap.canSpawn(nowMs)) return;
+
+        double backRad = Math.toRadians(sp.getYRot() + 180.0);
+        double tx = sp.getX() - Math.sin(backRad) * 16.0;
+        double ty = sp.getY();
+        double tz = sp.getZ() + Math.cos(backRad) * 16.0;
+        Vec3 vEye = sp.getEyePosition();
+        Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
+        if (level.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK) {
+            int fakeId = HoneypotEspTrap.allocateEntityId();
+            UUID fakeUuid = UUID.randomUUID();
+            sp.connection.send(new ClientboundAddEntityPacket(
+                fakeId, fakeUuid, tx, ty, tz, 0f, sp.getYRot(), EntityTypes.ZOMBIE, 0, Vec3.ZERO, sp.getYRot()
+            ));
+            trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
+        }
+    }
+
+    private static int ampOf(MobEffectInstance inst) {
+        return inst != null ? inst.getAmplifier() : -1;
+    }
+
+    private static int setRecording(net.minecraft.commands.CommandSourceStack src, ServerPlayer target, String mode) {
+        PlayerTelemetryState st = ENGINE.getOrCreate(target.getUUID(), target.getGameProfile().name());
+        if (mode.equals("stop") || mode.equals("off")) {
+            st.setRecordLabel(null);
+            src.sendSuccess(() -> Component.literal("[MLAC] Stopped recording " + target.getName().getString() + "."), false);
+        } else if (mode.equals("legit") || mode.equals("cheat")) {
+            st.setRecordLabel(mode);
+            src.sendSuccess(() -> Component.literal("[MLAC] Recording " + target.getName().getString() + " as '" + mode + "'."), false);
+        } else {
+            src.sendFailure(Component.literal("[MLAC] Usage: /mlac record [player] <legit|cheat|stop>"));
+            return 0;
+        }
+        return Command.SINGLE_SUCCESS;
+    }
+
+    public static void emitPhysicsAlert(String playerName, String detail, float pingMs, float mspt) {
+        String text = String.format(
+            Locale.ROOT,
+            "[MLAC] %s flagged [PHYSICS:%s] ping=%.0fms mspt=%.1fms",
+            playerName, detail, pingMs, mspt
+        );
+        LOGGER.warn(text);
+        MinecraftServer srv = SERVER;
+        if (srv != null) {
+            Component comp = Component.literal(text);
+            for (UUID id : ALERT_SUBSCRIBERS) {
+                ServerPlayer staff = srv.getPlayerList().getPlayer(id);
+                if (staff != null && staff.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
+                    staff.sendSystemMessage(comp);
+                }
+            }
+        }
+    }
+
+    private static void handleAlert(AlertEvent ev) {
+        String text = String.format(
+            Locale.ROOT,
+            "[MLAC] %s flagged [%s] p=%.2f agg=%.2f buf=%.1f ping=%.0fms mspt=%.1fms",
+            ev.playerName(), ev.category(), ev.windowProb(), ev.aggScore(), ev.buffer(), ev.pingMs(), ev.serverMspt()
+        );
+        LOGGER.warn(text);
+        MinecraftServer srv = SERVER;
+        if (srv != null) {
+            Component comp = Component.literal(text);
+            srv.execute(() -> {
+                for (UUID id : ALERT_SUBSCRIBERS) {
+                    ServerPlayer staff = srv.getPlayerList().getPlayer(id);
+                    if (staff != null && staff.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
+                        staff.sendSystemMessage(comp);
+                    }
+                }
+            });
+        }
+    }
+
+    private static void handlePunish(AlertEvent ev) {
+        if (!CONFIG.isPunishEnabled()) return;
+        MinecraftServer srv = SERVER;
+        if (srv != null) {
+            srv.execute(() -> {
+                ServerPlayer target = srv.getPlayerList().getPlayer(ev.playerId());
+                if (target != null) {
+                    target.connection.disconnect(Component.literal("Disconnected by anti-cheat (anomalous behavior detected)."));
+                }
+            });
+        }
+    }
+
+    private static ScoringConfig loadOrCreateConfig(Path dataDir) {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Path file = dataDir.resolve("config.json");
+        try {
+            Files.createDirectories(dataDir);
+            if (Files.isRegularFile(file)) {
+                String raw = Files.readString(file, StandardCharsets.UTF_8);
+                ScoringConfig loaded = gson.fromJson(raw, ScoringConfig.class);
+                if (loaded != null) return loaded;
+            }
+            ScoringConfig def = new ScoringConfig();
+            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
+            return def;
+        } catch (IOException e) {
+            LOGGER.warn("Failed to read/write config.json, using defaults: {}", e.getMessage());
+            return new ScoringConfig();
+        }
+    }
+
+    private static PhysicsConfig loadOrCreatePhysicsConfig(Path dataDir) {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Path file = dataDir.resolve("physics.json");
+        try {
+            Files.createDirectories(dataDir);
+            if (Files.isRegularFile(file)) {
+                String raw = Files.readString(file, StandardCharsets.UTF_8);
+                PhysicsConfig loaded = gson.fromJson(raw, PhysicsConfig.class);
+                if (loaded != null) return loaded;
+            }
+            PhysicsConfig def = new PhysicsConfig();
+            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
+            return def;
+        } catch (IOException e) {
+            LOGGER.warn("Failed to read/write physics.json, using defaults: {}", e.getMessage());
+            return new PhysicsConfig();
+        }
+    }
+
+    private static AntiEspState loadOrCreateAntiEspConfig(Path dataDir) {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Path file = dataDir.resolve("antiesp.json");
+        try {
+            Files.createDirectories(dataDir);
+            if (Files.isRegularFile(file)) {
+                String raw = Files.readString(file, StandardCharsets.UTF_8);
+                AntiEspState loaded = gson.fromJson(raw, AntiEspState.class);
+                if (loaded != null) return loaded;
+            }
+            AntiEspState def = new AntiEspState();
+            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
+            return def;
+        } catch (IOException e) {
+            LOGGER.warn("Failed to read/write antiesp.json, using defaults: {}", e.getMessage());
+            return new AntiEspState();
+        }
+    }
+}

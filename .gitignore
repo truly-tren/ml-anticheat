@@ -1,0 +1,25 @@
+# Gradle & Java builds
+.gradle/
+build/
+**/build/
+**/.gradle/
+*.class
+*.log
+
+# Python virtual environments & caches
+trainer/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# IDEs & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local test server runs
+run/
+**/run/

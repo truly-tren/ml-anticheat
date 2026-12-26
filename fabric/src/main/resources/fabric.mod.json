@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "mlac",
+  "version": "${version}",
+  "name": "ML Anti-Cheat",
+  "description": "Zero-false-positive async ML behavioral anti-cheat for Minecraft ${minecraft_version} (Fabric Mixins + ONNX Runtime)",
+  "license": "AGPL-3.0-or-later",
+  "environment": "server",
+  "entrypoints": {
+    "main": [
+      "com.mlac.fabric.MlAntiCheatFabric"
+    ]
+  },
+  "mixins": [
+    "mlac.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "fabric-api": "*",
+    "minecraft": ">=${minecraft_version}"
+  }
+}

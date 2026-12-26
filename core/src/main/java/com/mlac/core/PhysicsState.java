@@ -1,0 +1,343 @@
+package com.mlac.core;
+
+/**
+ * Zero-allocation per-player deterministic physics state (NoFall, Fly/Hover, Speed,
+ * Timer, Reach, FastBreak). Runs on the main server thread in O(1) per tick.
+ */
+public final class PhysicsState {
+    private boolean hasSafePos = false;
+    private double safeX, safeY, safeZ;
+
+    private boolean initialized = false;
+    private double lastX, lastY, lastZ;
+
+    // Grace timers (join, teleport, respawn, knockback, elytra landing, water exit)
+    private int graceTicks = 0;
+    private int knockbackGraceTicks = 0;
+    private int exemptTailTicks = 0;
+
+    // NoFall state
+    private double trackedFallDist = 0.0;
+    private int noFallSpoofTicks = 0;
+    private long lastNoFallAlertMs = -1_000_000L;
+
+    // Fly / Hover / Ascend state
+    private int airTicks = 0;
+    private int hoverStreak = 0;
+    private int ascendStreak = 0;
+    private long lastFlyAlertMs = -1_000_000L;
+
+    // Blatant airborne speed state
+    private int speedStreak = 0;
+    private long lastSpeedAlertMs = -1_000_000L;
+
+    // Packet timer window (last 40 move packet timestamps in ms)
+    private final long[] pktTimesMs = new long[40];
+    private int pktHead = 0;
+    private int pktCount = 0;
+    private int timerStreak = 0;
+    private long lastTimerAlertMs = -1_000_000L;
+
+    // Reach & FastBreak
+    private long lastReachAlertMs = -1_000_000L;
+    private int fastBreakStreak = 0;
+    private long lastBreakAlertMs = -1_000_000L;
+
+    public void reset(double x, double y, double z, int grace) {
+        this.lastX = x;
+        this.lastY = y;
+        this.lastZ = z;
+        this.safeX = x;
+        this.safeY = y;
+        this.safeZ = z;
+        this.hasSafePos = true;
+        this.initialized = true;
+        this.graceTicks = Math.max(this.graceTicks, grace);
+        this.trackedFallDist = 0.0;
+        this.noFallSpoofTicks = 0;
+        this.airTicks = 0;
+        this.hoverStreak = 0;
+        this.ascendStreak = 0;
+        this.speedStreak = 0;
+        this.pktHead = 0;
+        this.pktCount = 0;
+        this.timerStreak = 0;
+        this.fastBreakStreak = 0;
+    }
+
+    public void grantGrace(int ticks) {
+        this.graceTicks = Math.max(this.graceTicks, ticks);
+    }
+
+    /**
+     * Grant temporary Fly/Speed/NoFall grace after server-applied velocity
+     * (Wind Charges, End Crystals, TNT, Respawn Anchors, Mace/Knockback, Pistons).
+     */
+    public void grantVelocityGrace(int ticks) {
+        this.knockbackGraceTicks = Math.max(this.knockbackGraceTicks, ticks);
+        this.hoverStreak = 0;
+        this.ascendStreak = 0;
+        this.speedStreak = 0;
+        this.noFallSpoofTicks = 0;
+    }
+
+    public void recordMovePacketTime(long nowMs) {
+        pktTimesMs[pktHead] = nowMs;
+        pktHead = (pktHead + 1) % pktTimesMs.length;
+        if (pktCount < pktTimesMs.length) pktCount++;
+    }
+
+    public CheckAction tick(
+        PhysicsConfig cfg,
+        double x, double y, double z,
+        boolean clientOnGround,
+        boolean serverGround,
+        boolean inLiquid,
+        boolean onClimbable,
+        boolean isGliding,
+        boolean isVehicle,
+        boolean allowFlight,
+        boolean hasLevitation,
+        boolean hasSlowFalling,
+        int speedAmp,
+        int jumpAmp,
+        boolean hurtActive,
+        float pingMs,
+        float serverMspt,
+        long nowMs
+    ) {
+        if (!cfg.enabled) {
+            updateLastPos(x, y, z);
+            return CheckAction.NONE;
+        }
+
+        if (!initialized) {
+            reset(x, y, z, 25);
+            return CheckAction.NONE;
+        }
+
+        double dx = x - lastX;
+        double dy = y - lastY;
+        double dz = z - lastZ;
+        double horizSpeed = Math.hypot(dx, dz);
+        updateLastPos(x, y, z);
+
+        if (hurtActive) {
+            knockbackGraceTicks = 18;
+        } else if (knockbackGraceTicks > 0) {
+            knockbackGraceTicks--;
+        }
+
+        boolean hardExempt = inLiquid || onClimbable || isGliding || isVehicle
+            || allowFlight || hasLevitation || hasSlowFalling;
+
+        if (hardExempt) {
+            exemptTailTicks = 15;
+            trackedFallDist = 0.0;
+            noFallSpoofTicks = 0;
+            airTicks = 0;
+            hoverStreak = 0;
+            ascendStreak = 0;
+            speedStreak = 0;
+            if (serverGround) {
+                safeX = x; safeY = y; safeZ = z; hasSafePos = true;
+            }
+            return CheckAction.NONE;
+        }
+        if (exemptTailTicks > 0) {
+            exemptTailTicks--;
+        }
+
+        if (graceTicks > 0) {
+            graceTicks--;
+            if (serverGround) {
+                safeX = x; safeY = y; safeZ = z; hasSafePos = true;
+            }
+            return CheckAction.NONE;
+        }
+
+        if (serverMspt > cfg.maxMsptGrace) {
+            hoverStreak = Math.max(0, hoverStreak - 1);
+            ascendStreak = Math.max(0, ascendStreak - 1);
+            speedStreak = Math.max(0, speedStreak - 1);
+            timerStreak = Math.max(0, timerStreak - 1);
+            return CheckAction.NONE;
+        }
+
+        // Ignore huge single-tick jumps (likely unhandled teleport)
+        if (horizSpeed > 6.0 || Math.abs(dy) > 6.0) {
+            trackedFallDist = 0.0;
+            airTicks = 0;
+            hoverStreak = 0;
+            ascendStreak = 0;
+            return CheckAction.NONE;
+        }
+
+        String alert = null;
+        boolean doSetback = false;
+        double enforceFallDist = 0.0;
+
+        // === 1. Ground & NoFall tracking ===
+        if (serverGround) {
+            if (cfg.nofallEnabled && cfg.nofallEnforceDamage
+                && noFallSpoofTicks >= 2 && trackedFallDist >= 3.5) {
+                enforceFallDist = trackedFallDist;
+                if (nowMs - lastNoFallAlertMs >= cfg.alertCooldownMs) {
+                    lastNoFallAlertMs = nowMs;
+                    alert = "NOFALL (spoofed onGround, fall=" + round1(trackedFallDist) + "b)";
+                }
+            }
+            safeX = x;
+            safeY = y;
+            safeZ = z;
+            hasSafePos = true;
+            trackedFallDist = 0.0;
+            noFallSpoofTicks = 0;
+            airTicks = 0;
+            hoverStreak = 0;
+            ascendStreak = 0;
+            speedStreak = 0;
+        } else {
+            airTicks++;
+            if (dy < 0.0) {
+                trackedFallDist += -dy;
+            }
+
+            // Detect client claiming onGround=true while airborne and falling
+            if (cfg.nofallEnabled && clientOnGround && dy < -0.08 && knockbackGraceTicks == 0) {
+                noFallSpoofTicks++;
+                if (noFallSpoofTicks >= 3 && nowMs - lastNoFallAlertMs >= cfg.alertCooldownMs) {
+                    lastNoFallAlertMs = nowMs;
+                    alert = "NOFALL (onGround=true in air, fall=" + round1(trackedFallDist) + "b, ticks=" + noFallSpoofTicks + ")";
+                }
+            }
+
+            // === 2. Fly / Hover / Illegal Ascent ===
+            if (cfg.flyEnabled && knockbackGraceTicks == 0 && exemptTailTicks == 0) {
+                int minAir = cfg.flyHoverMinAirTicks + (jumpAmp >= 0 ? (jumpAmp + 1) * 3 : 0);
+                if (airTicks >= minAir && dy >= -0.06 && dy <= 0.12) {
+                    hoverStreak++;
+                } else if (dy < -0.15) {
+                    hoverStreak = Math.max(0, hoverStreak - 2);
+                }
+
+                if (airTicks >= minAir && dy > 0.06) {
+                    ascendStreak++;
+                } else {
+                    ascendStreak = Math.max(0, ascendStreak - 1);
+                }
+
+                if (hoverStreak >= cfg.flyHoverStreak || ascendStreak >= cfg.flyAscendStreak) {
+                    doSetback = cfg.enableSetback && hasSafePos;
+                    String reason = ascendStreak >= cfg.flyAscendStreak ? "ascend" : "hover";
+                    if (nowMs - lastFlyAlertMs >= cfg.alertCooldownMs) {
+                        lastFlyAlertMs = nowMs;
+                        alert = "FLY (" + reason + ", air=" + airTicks + "t, dy=" + round2(dy) + ")";
+                    }
+                    hoverStreak = 0;
+                    ascendStreak = 0;
+                }
+            }
+
+            // === 3. Blatant airborne horizontal speed ===
+            if (cfg.speedEnabled && knockbackGraceTicks == 0 && exemptTailTicks == 0) {
+                double maxAirSpeed = 0.56 * (1.0 + (speedAmp >= 0 ? 0.25 * (speedAmp + 1) : 0.0))
+                    + (pingMs > 120f ? 0.25 : 0.10);
+                if (airTicks >= 4 && horizSpeed > maxAirSpeed) {
+                    speedStreak++;
+                    if (speedStreak >= cfg.speedStreak) {
+                        doSetback = doSetback || (cfg.enableSetback && hasSafePos);
+                        if (nowMs - lastSpeedAlertMs >= cfg.alertCooldownMs) {
+                            lastSpeedAlertMs = nowMs;
+                            alert = "SPEED (air=" + round2(horizSpeed) + "b/t > " + round2(maxAirSpeed) + ")";
+                        }
+                        speedStreak = 0;
+                    }
+                } else {
+                    speedStreak = Math.max(0, speedStreak - 1);
+                }
+            }
+        }
+
+        // === 4. Packet Timer check ===
+        if (cfg.timerEnabled && pingMs < 350f && pktCount >= 32) {
+            int oldestIdx = (pktHead - pktCount + pktTimesMs.length) % pktTimesMs.length;
+            long elapsedMs = nowMs - pktTimesMs[oldestIdx];
+            if (elapsedMs >= 700L && elapsedMs <= 6000L) {
+                double pps = (pktCount - 1) * 1000.0 / elapsedMs;
+                if (pps > cfg.maxMovePacketsPerSec) {
+                    timerStreak++;
+                    if (timerStreak >= 6 && nowMs - lastTimerAlertMs >= cfg.alertCooldownMs) {
+                        lastTimerAlertMs = nowMs;
+                        if (alert == null) {
+                            alert = "TIMER (" + round1(pps) + " pkt/s)";
+                        }
+                        timerStreak = 0;
+                    }
+                } else {
+                    timerStreak = Math.max(0, timerStreak - 1);
+                }
+            }
+        }
+
+        if (alert == null && !doSetback && enforceFallDist <= 0.0) {
+            return CheckAction.NONE;
+        }
+        return new CheckAction(alert, doSetback, safeX, safeY, safeZ, enforceFallDist);
+    }
+
+    public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, long nowMs) {
+        if (!cfg.enabled || !cfg.reachEnabled) return null;
+        float limit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
+        if (eyeToBoxDist > limit && (nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
+            lastReachAlertMs = nowMs;
+            return "REACH (" + round2(eyeToBoxDist) + "b > " + round2(limit) + "b)";
+        }
+        return null;
+    }
+
+    public String checkFastBreak(PhysicsConfig cfg, float actualTicks, float expectedTicks, long nowMs) {
+        if (!cfg.enabled || !cfg.fastBreakEnabled) return null;
+        if (expectedTicks < cfg.minExpectedBreakTicks) {
+            fastBreakStreak = 0;
+            return null;
+        }
+        float ratio = actualTicks / expectedTicks;
+        if (ratio < cfg.minBreakRatio) {
+            fastBreakStreak++;
+            if (fastBreakStreak >= cfg.fastBreakStreak && (nowMs - lastBreakAlertMs) >= cfg.alertCooldownMs) {
+                lastBreakAlertMs = nowMs;
+                fastBreakStreak = 0;
+                return "FASTBREAK (ratio=" + round2(ratio) + ", " + round1(actualTicks) + "/" + round1(expectedTicks) + "t)";
+            }
+        } else {
+            fastBreakStreak = Math.max(0, fastBreakStreak - 1);
+        }
+        return null;
+    }
+
+    private void updateLastPos(double x, double y, double z) {
+        this.lastX = x;
+        this.lastY = y;
+        this.lastZ = z;
+    }
+
+    private static String round1(double v) {
+        return String.format(java.util.Locale.ROOT, "%.1f", v);
+    }
+
+    private static String round2(double v) {
+        return String.format(java.util.Locale.ROOT, "%.2f", v);
+    }
+
+    public record CheckAction(
+        String alertDetail,
+        boolean setback,
+        double setbackX,
+        double setbackY,
+        double setbackZ,
+        double enforceFallDistance
+    ) {
+        public static final CheckAction NONE = new CheckAction(null, false, 0, 0, 0, 0);
+    }
+}

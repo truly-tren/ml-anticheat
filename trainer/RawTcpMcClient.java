@@ -1,0 +1,548 @@
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Random;
+import java.util.UUID;
+
+/**
+ * Lightweight raw-TCP Minecraft 26.4.1 (protocol 779) client for live dataset collection
+ * and end-to-end verification against Paper 26.4.1 and Fabric 26.4.1 servers.
+ *
+ * Packet IDs and wire layouts are derived directly from minecraft-merged-deobf-26.4.1.jar
+ * in the local Gradle cache (LoginProtocols, ConfigurationProtocols, GameProtocols).
+ *
+ * Usage:
+ *   java RawTcpMcClient <host> <port> <username> <scenario> <durationSeconds> [pingJitterMs]
+ * Scenarios:
+ *   legit_walk | legit_jitter | legit_flicks | legit_mine |
+ *   cheat_snap | cheat_path | cheat_fastbreak | cheat_timer
+ */
+public final class RawTcpMcClient {
+    private static final int PROTOCOL_VERSION = 779;
+
+    // Login state IDs
+    private static final int SB_HELLO = 0x00;
+    private static final int SB_LOGIN_ACK = 0x03;
+    private static final int SB_OPTIONS_APPLIED = 0x05;
+    private static final int CB_LOGIN_DISCONNECT = 0x00;
+    private static final int CB_LOGIN_FINISHED = 0x02;
+    private static final int CB_APPLY_OPTIONS = 0x06;
+
+    // Config state IDs
+    private static final int SB_CFG_FINISH = 0x03;
+    private static final int SB_CFG_KEEP_ALIVE = 0x04;
+    private static final int SB_CFG_PONG = 0x05;
+    private static final int SB_CFG_KNOWN_PACKS = 0x07;
+    private static final int CB_CFG_DISCONNECT = 0x02;
+    private static final int CB_CFG_FINISH = 0x03;
+    private static final int CB_CFG_KEEP_ALIVE = 0x04;
+    private static final int CB_CFG_PING = 0x05;
+    private static final int CB_CFG_KNOWN_PACKS = 0x0F;
+
+    // Play state IDs
+    private static final int SB_ACCEPT_TP = 0x00;
+    private static final int SB_CHUNK_BATCH_RECEIVED = 0x0B;
+    private static final int SB_CLIENT_TICK_END = 0x0D;
+    private static final int SB_PLAY_KEEP_ALIVE = 0x1C;
+    private static final int SB_MOVE_POS_ROT = 0x1F;
+    private static final int SB_PLAYER_ACTION = 0x29;
+    private static final int SB_PLAYER_LOADED = 0x2C;
+    private static final int SB_PLAY_PONG = 0x2D;
+    private static final int SB_SET_CARRIED_ITEM = 0x36;
+
+    private static final int CB_CHUNK_BATCH_FINISHED = 0x0C;
+    private static final int CB_PLAY_DISCONNECT = 0x21;
+    private static final int CB_PLAY_KEEP_ALIVE = 0x2E;
+    private static final int CB_PLAY_PING = 0x3F;
+    private static final int CB_PLAYER_POSITION = 0x4A;
+
+    private volatile boolean running = true;
+    private volatile boolean inPlay = false;
+    private volatile boolean hasSpawnPos = false;
+    private volatile double x = 0, y = 64, z = 0;
+    private volatile float yaw = 0, pitch = 0;
+    private int movePacketsSent = 0;
+    private int teleportsAccepted = 0;
+    private String disconnectReason = null;
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 5) {
+            System.err.println("Usage: RawTcpMcClient <host> <port> <username> <scenario> <durationSec> [jitterMs]");
+            System.exit(2);
+        }
+        String host = args[0];
+        int port = Integer.parseInt(args[1]);
+        String user = args[2];
+        String scenario = args[3];
+        int durationSec = Integer.parseInt(args[4]);
+        int jitterMs = args.length >= 6 ? Integer.parseInt(args[5]) : 0;
+
+        new RawTcpMcClient().run(host, port, user, scenario, durationSec, jitterMs);
+    }
+
+    private void run(String host, int port, String user, String scenario, int durationSec, int jitterMs) throws Exception {
+        UUID offlineUuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + user).getBytes(StandardCharsets.UTF_8));
+        Random rng = new Random(user.hashCode() * 31L + scenario.hashCode());
+
+        try (Socket sock = new Socket(host, port)) {
+            sock.setTcpNoDelay(true);
+            sock.setSoTimeout(30_000);
+            DataInputStream in = new DataInputStream(sock.getInputStream());
+            DataOutputStream out = new DataOutputStream(sock.getOutputStream());
+            Object writeLock = new Object();
+
+            // 1. Handshake (C->S 0x00, intent=2 LOGIN)
+            ByteArrayOutputStream hs = new ByteArrayOutputStream();
+            writeVarInt(hs, 0x00);
+            writeVarInt(hs, PROTOCOL_VERSION);
+            writeString(hs, host);
+            hs.write((port >> 8) & 0xFF);
+            hs.write(port & 0xFF);
+            writeVarInt(hs, 2); // LOGIN
+            sendPacket(out, writeLock, hs.toByteArray());
+
+            // 2. Login Start (ServerboundHelloPacket)
+            ByteArrayOutputStream hello = new ByteArrayOutputStream();
+            writeVarInt(hello, SB_HELLO);
+            writeString(hello, user);
+            writeUuid(hello, offlineUuid);
+            sendPacket(out, writeLock, hello.toByteArray());
+
+            // Reader loop in Login -> Config -> Play
+            int state = 1; // 1=login, 2=config, 3=play
+            long deadline = System.currentTimeMillis() + durationSec * 1000L;
+            Thread simThread = null;
+
+            while (running && System.currentTimeMillis() < deadline) {
+                int len;
+                try {
+                    len = readVarInt(in);
+                } catch (EOFException e) {
+                    System.out.println("[" + user + "] EOF from server (disconnect=" + disconnectReason + ")");
+                    break;
+                }
+                if (len <= 0 || len > 8 * 1024 * 1024) {
+                    throw new IOException("Invalid packet length: " + len);
+                }
+                byte[] buf = in.readNBytes(len);
+                int[] pos = {0};
+                int id = readVarInt(buf, pos);
+
+                if (state == 1) {
+                    if (id == CB_LOGIN_DISCONNECT) {
+                        disconnectReason = readString(buf, pos);
+                        System.out.println("[" + user + "] Login disconnect: " + disconnectReason);
+                        break;
+                    } else if (id == CB_APPLY_OPTIONS) {
+                        ByteArrayOutputStream ack = new ByteArrayOutputStream();
+                        writeVarInt(ack, SB_OPTIONS_APPLIED);
+                        sendPacket(out, writeLock, ack.toByteArray());
+                    } else if (id == CB_LOGIN_FINISHED) {
+                        ByteArrayOutputStream ack = new ByteArrayOutputStream();
+                        writeVarInt(ack, SB_LOGIN_ACK);
+                        sendPacket(out, writeLock, ack.toByteArray());
+                        state = 2;
+                        System.out.println("[" + user + "] Entered CONFIG state");
+                    }
+                } else if (state == 2) {
+                    if (id == CB_CFG_DISCONNECT) {
+                        disconnectReason = "config_disconnect";
+                        System.out.println("[" + user + "] Config disconnect");
+                        break;
+                    } else if (id == CB_CFG_KEEP_ALIVE) {
+                        long ka = readLong(buf, pos);
+                        ByteArrayOutputStream p = new ByteArrayOutputStream();
+                        writeVarInt(p, SB_CFG_KEEP_ALIVE);
+                        writeLong(p, ka);
+                        sendPacket(out, writeLock, p.toByteArray());
+                    } else if (id == CB_CFG_PING) {
+                        int pid = readInt(buf, pos);
+                        ByteArrayOutputStream p = new ByteArrayOutputStream();
+                        writeVarInt(p, SB_CFG_PONG);
+                        writeInt(p, pid);
+                        sendPacket(out, writeLock, p.toByteArray());
+                    } else if (id == CB_CFG_KNOWN_PACKS) {
+                        ByteArrayOutputStream p = new ByteArrayOutputStream();
+                        writeVarInt(p, SB_CFG_KNOWN_PACKS);
+                        writeVarInt(p, 0); // empty list
+                        sendPacket(out, writeLock, p.toByteArray());
+                    } else if (id == CB_CFG_FINISH) {
+                        ByteArrayOutputStream p = new ByteArrayOutputStream();
+                        writeVarInt(p, SB_CFG_FINISH);
+                        sendPacket(out, writeLock, p.toByteArray());
+                        state = 3;
+                        inPlay = true;
+                        System.out.println("[" + user + "] Entered PLAY state (" + scenario + ", jitter=" + jitterMs + "ms)");
+                    }
+                } else if (state == 3) {
+                    if (id == CB_PLAY_DISCONNECT) {
+                        disconnectReason = "play_disconnect";
+                        System.out.println("[" + user + "] Disconnected during PLAY!");
+                        break;
+                    } else if (id == CB_PLAY_KEEP_ALIVE) {
+                        long ka = readLong(buf, pos);
+                        int delay = jitterMs > 0 ? rng.nextInt(jitterMs + 1) : 0;
+                        Thread.ofVirtual().start(() -> {
+                            try {
+                                if (delay > 0) Thread.sleep(delay);
+                                ByteArrayOutputStream p = new ByteArrayOutputStream();
+                                writeVarInt(p, SB_PLAY_KEEP_ALIVE);
+                                writeLong(p, ka);
+                                sendPacket(out, writeLock, p.toByteArray());
+                            } catch (Exception ignored) {}
+                        });
+                    } else if (id == CB_PLAY_PING) {
+                        int pid = readInt(buf, pos);
+                        ByteArrayOutputStream p = new ByteArrayOutputStream();
+                        writeVarInt(p, SB_PLAY_PONG);
+                        writeInt(p, pid);
+                        sendPacket(out, writeLock, p.toByteArray());
+                    } else if (id == CB_CHUNK_BATCH_FINISHED) {
+                        ByteArrayOutputStream p = new ByteArrayOutputStream();
+                        writeVarInt(p, SB_CHUNK_BATCH_RECEIVED);
+                        writeFloat(p, 20.0f);
+                        sendPacket(out, writeLock, p.toByteArray());
+                    } else if (id == CB_PLAYER_POSITION) {
+                        int tpId = readVarInt(buf, pos);
+                        double px = readDouble(buf, pos);
+                        double py = readDouble(buf, pos);
+                        double pz = readDouble(buf, pos);
+                        readDouble(buf, pos); // vx
+                        readDouble(buf, pos); // vy
+                        readDouble(buf, pos); // vz
+                        float pYaw = readFloat(buf, pos);
+                        float pPitch = readFloat(buf, pos);
+                        int rel = readInt(buf, pos);
+
+                        if ((rel & 1) == 0) x = px; else x += px;
+                        if ((rel & 2) == 0) y = py; else y += py;
+                        if ((rel & 4) == 0) z = pz; else z += pz;
+                        if ((rel & 8) == 0) yaw = pYaw; else yaw += pYaw;
+                        if ((rel & 16) == 0) pitch = pPitch; else pitch += pPitch;
+                        System.out.println("[" + user + "] TP#" + tpId + " len=" + buf.length + " pos=(" + x + "," + y + "," + z + ") rot=(" + yaw + "," + pitch + ") rel=" + rel);
+
+                        ByteArrayOutputStream tp = new ByteArrayOutputStream();
+                        writeVarInt(tp, SB_ACCEPT_TP);
+                        writeVarInt(tp, tpId);
+                        writeDouble(tp, x);
+                        writeDouble(tp, y);
+                        writeDouble(tp, z);
+                        writeFloat(tp, yaw);
+                        writeFloat(tp, pitch);
+                        sendPacket(out, writeLock, tp.toByteArray());
+                        teleportsAccepted++;
+
+                    if (!hasSpawnPos) {
+                        hasSpawnPos = true;
+                        ByteArrayOutputStream loaded = new ByteArrayOutputStream();
+                        writeVarInt(loaded, SB_PLAYER_LOADED);
+                        sendPacket(out, writeLock, loaded.toByteArray());
+
+                        simThread = Thread.ofPlatform().daemon().start(() ->
+                            runScenario(out, writeLock, scenario, deadline, jitterMs, rng)
+                        );
+                    }
+                    }
+                }
+            }
+
+            running = false;
+            if (simThread != null) simThread.join(1000);
+            System.out.println("[" + user + "] Finished scenario=" + scenario
+                + " moves=" + movePacketsSent + " tps=" + teleportsAccepted
+                + " disconnect=" + disconnectReason);
+        }
+    }
+
+    private void runScenario(
+        DataOutputStream out, Object lock, String scenario,
+        long deadline, int jitterMs, Random rng
+    ) {
+        final float sens = 0.15f;
+        int tick = 0;
+        double heading = 0.0;
+        while (running && System.currentTimeMillis() < deadline) {
+            try {
+                long sleepMs = 50L;
+                double step = 0.21;
+                float dyaw = 0f, dpitch = 0f;
+                boolean onGround = true;
+
+                switch (scenario) {
+                    case "legit_walk" -> {
+                        heading += rng.nextGaussian() * 0.05;
+                        step = 0.18 + rng.nextDouble() * 0.05;
+                        dyaw = Math.round(rng.nextGaussian() * 4.0) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 2.0) * sens;
+                        if (tick % 45 == 0) sendSlot(out, lock, tick % 9);
+                    }
+                    case "legit_jitter" -> {
+                        heading += rng.nextGaussian() * 0.06;
+                        step = 0.20 + rng.nextDouble() * 0.06;
+                        dyaw = Math.round(rng.nextGaussian() * 6.0) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        // Simulate realistic 50-250ms network jitter bursts
+                        if (tick % 12 == 0) {
+                            sleepMs = 50L + rng.nextInt(Math.max(1, jitterMs));
+                        } else if (tick % 12 == 1) {
+                            sleepMs = 15L;
+                        }
+                    }
+                    case "legit_flicks" -> {
+                        heading += rng.nextGaussian() * 0.05;
+                        step = 0.20;
+                        if (tick % 15 == 0) {
+                            int counts = (rng.nextBoolean() ? 1 : -1) * (120 + rng.nextInt(200));
+                            dyaw = counts * sens;
+                            dpitch = Math.round((rng.nextDouble() - 0.5) * 60.0) * sens;
+                        } else if (tick % 15 == 1) {
+                            dyaw = Math.round(rng.nextGaussian() * 12.0) * sens;
+                        } else {
+                            dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        }
+                    }
+                    case "legit_mine" -> {
+                        step = 0.02;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 2.0) * sens;
+                        int bx = (int) Math.floor(x) + 1;
+                        int by = (int) Math.floor(y);
+                        int bz = (int) Math.floor(z);
+                        if (tick % 20 == 0) sendAction(out, lock, 0, bx, by, bz); // START_DESTROY_BLOCK (0)
+                        if (tick % 20 == 18) sendAction(out, lock, 3, bx, by, bz); // STOP_DESTROY_BLOCK (3 in 26.4.1!)
+                    }
+                    case "cheat_snap" -> {
+                        // Unnatural off-GCD rotation snaps every 10 ticks
+                        step = 0.24;
+                        if (tick % 10 == 0) {
+                            dyaw = (rng.nextBoolean() ? 1f : -1f) * (72.317f + rng.nextFloat() * 48.13f);
+                            dpitch = 21.473f * (rng.nextBoolean() ? 1f : -1f);
+                        } else {
+                            dyaw = 0.137f;
+                            dpitch = -0.071f;
+                        }
+                    }
+                    case "cheat_path" -> {
+                        // Robotic constant speed + exact off-GCD linear yaw sweep + 90-degree snaps
+                        step = 0.25;
+                        int phase = tick % 30;
+                        if (phase < 10) {
+                            dyaw = 7.333f;
+                        } else if (phase == 10) {
+                            dyaw = 90.0f;
+                        } else {
+                            dyaw = 0f;
+                        }
+                        dpitch = 0f;
+                    }
+                    case "cheat_fastbreak" -> {
+                        // Impossible break-cadence automation (START/STOP 1 tick apart on solid stone below feet)
+                        step = 0.01;
+                        int bx = (int) Math.floor(x) + ((tick / 2) % 3) - 1;
+                        int by = (int) Math.floor(y) - 1;
+                        int bz = (int) Math.floor(z) + 1;
+                        if (tick % 2 == 0) {
+                            dyaw = (rng.nextFloat() - 0.5f) * 90f;
+                            sendAction(out, lock, 0, bx, by, bz); // START_DESTROY_BLOCK (0)
+                        } else {
+                            sendAction(out, lock, 3, bx, by, bz); // STOP_DESTROY_BLOCK (3 in 26.4.1!)
+                        }
+                    }
+                    case "cheat_timer" -> {
+                        // Sustained 1.45x timer/speed drift
+                        sleepMs = 34L;
+                        step = 0.48;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                    }
+                    case "cheat_fly_hover" -> {
+                        // Lift 4 blocks off ground then hover mid-air without elytra/levitation
+                        step = 0.08;
+                        onGround = false;
+                        if (tick == 1) y += 1.0;
+                        else if (tick == 2) y += 1.0;
+                        else if (tick == 3) y += 1.0;
+                        else if (tick == 4) y += 1.0;
+                        dyaw = Math.round(rng.nextGaussian() * 2.0) * sens;
+                    }
+                    case "cheat_nofall" -> {
+                        // Climb smoothly then continuously drop while spoofing onGround=true
+                        step = 0.02;
+                        onGround = true;
+                        int ph = tick % 40;
+                        if (tick < 10) {
+                            step = 0.0;
+                        } else if (ph < 16) {
+                            y += 0.45;
+                        } else {
+                            y -= 0.35;
+                        }
+                        dyaw = Math.round(rng.nextGaussian() * 1.5) * sens;
+                    }
+                    case "cheat_baritone" -> {
+                        // Snap to voxel center (0.5), exact cardinal yaw 0.0, pitch locked 0.0, constant speed
+                        heading = Math.PI / 2.0; // +Z direction
+                        x = Math.floor(x) + 0.5;
+                        yaw = 0.0f;
+                        pitch = 0.0f;
+                        step = 0.22;
+                        dyaw = 0.0f;
+                        dpitch = 0.0f;
+                    }
+                }
+
+                x += Math.cos(heading) * step;
+                z += Math.sin(heading) * step;
+                yaw = wrap(yaw + dyaw);
+                pitch = Math.max(-90f, Math.min(90f, pitch + dpitch));
+
+                sendMovePosRot(out, lock, x, y, z, yaw, pitch, onGround);
+                ByteArrayOutputStream tickEnd = new ByteArrayOutputStream();
+                writeVarInt(tickEnd, SB_CLIENT_TICK_END);
+                sendPacket(out, lock, tickEnd.toByteArray());
+                movePacketsSent++;
+                tick++;
+                Thread.sleep(sleepMs);
+            } catch (Exception e) {
+                break;
+            }
+        }
+    }
+
+    private static void sendMovePosRot(DataOutputStream out, Object lock, double x, double y, double z, float yaw, float pitch, boolean onGround) throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        writeVarInt(p, SB_MOVE_POS_ROT);
+        writeDouble(p, x);
+        writeDouble(p, y);
+        writeDouble(p, z);
+        writeFloat(p, yaw);
+        writeFloat(p, pitch);
+        p.write(onGround ? 0x01 : 0x00); // flags: bit0=onGround, bit1=horizontalCollision
+        sendPacket(out, lock, p.toByteArray());
+    }
+
+    private static void sendAction(DataOutputStream out, Object lock, int action, int bx, int by, int bz) throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        writeVarInt(p, SB_PLAYER_ACTION);
+        writeVarInt(p, action);
+        long packed = (((long) (bx & 0x3FFFFFF)) << 38) | (((long) (bz & 0x3FFFFFF)) << 12) | ((long) (by & 0xFFF));
+        writeLong(p, packed);
+        p.write(1); // Direction.UP = 1
+        writeVarInt(p, 0); // sequence
+        sendPacket(out, lock, p.toByteArray());
+    }
+
+    private static void sendSlot(DataOutputStream out, Object lock, int slot) throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        writeVarInt(p, SB_SET_CARRIED_ITEM);
+        p.write((slot >> 8) & 0xFF);
+        p.write(slot & 0xFF);
+        sendPacket(out, lock, p.toByteArray());
+    }
+
+    private static float wrap(float d) {
+        d %= 360f;
+        if (d > 180f) d -= 360f;
+        if (d < -180f) d += 360f;
+        return d;
+    }
+
+    private static void sendPacket(DataOutputStream out, Object lock, byte[] payload) throws IOException {
+        ByteArrayOutputStream frame = new ByteArrayOutputStream();
+        writeVarInt(frame, payload.length);
+        frame.write(payload);
+        byte[] bytes = frame.toByteArray();
+        synchronized (lock) {
+            out.write(bytes);
+            out.flush();
+        }
+    }
+
+    private static void writeVarInt(ByteArrayOutputStream out, int v) {
+        while ((v & ~0x7F) != 0) {
+            out.write((v & 0x7F) | 0x80);
+            v >>>= 7;
+        }
+        out.write(v);
+    }
+
+    private static int readVarInt(DataInputStream in) throws IOException {
+        int val = 0, shift = 0;
+        while (true) {
+            int b = in.readUnsignedByte();
+            val |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return val;
+            shift += 7;
+            if (shift > 35) throw new IOException("VarInt too big");
+        }
+    }
+
+    private static int readVarInt(byte[] buf, int[] pos) {
+        int val = 0, shift = 0;
+        while (pos[0] < buf.length) {
+            int b = buf[pos[0]++] & 0xFF;
+            val |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return val;
+            shift += 7;
+        }
+        return val;
+    }
+
+    private static void writeString(ByteArrayOutputStream out, String s) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        writeVarInt(out, b.length);
+        out.writeBytes(b);
+    }
+
+    private static String readString(byte[] buf, int[] pos) {
+        int len = readVarInt(buf, pos);
+        int end = Math.min(buf.length, pos[0] + len);
+        String s = new String(buf, pos[0], end - pos[0], StandardCharsets.UTF_8);
+        pos[0] = end;
+        return s;
+    }
+
+    private static void writeUuid(ByteArrayOutputStream out, UUID u) {
+        writeLong(out, u.getMostSignificantBits());
+        writeLong(out, u.getLeastSignificantBits());
+    }
+
+    private static void writeLong(ByteArrayOutputStream out, long v) {
+        for (int i = 56; i >= 0; i -= 8) out.write((int) ((v >>> i) & 0xFF));
+    }
+
+    private static long readLong(byte[] buf, int[] pos) {
+        long v = 0;
+        for (int i = 0; i < 8; i++) v = (v << 8) | (buf[pos[0]++] & 0xFFL);
+        return v;
+    }
+
+    private static void writeInt(ByteArrayOutputStream out, int v) {
+        for (int i = 24; i >= 0; i -= 8) out.write((v >>> i) & 0xFF);
+    }
+
+    private static int readInt(byte[] buf, int[] pos) {
+        int v = 0;
+        for (int i = 0; i < 4; i++) v = (v << 8) | (buf[pos[0]++] & 0xFF);
+        return v;
+    }
+
+    private static void writeFloat(ByteArrayOutputStream out, float f) {
+        writeInt(out, Float.floatToRawIntBits(f));
+    }
+
+    private static float readFloat(byte[] buf, int[] pos) {
+        return Float.intBitsToFloat(readInt(buf, pos));
+    }
+
+    private static void writeDouble(ByteArrayOutputStream out, double d) {
+        writeLong(out, Double.doubleToRawLongBits(d));
+    }
+
+    private static double readDouble(byte[] buf, int[] pos) {
+        return Double.longBitsToDouble(readLong(buf, pos));
+    }
+}
