@@ -42,7 +42,8 @@ public final class AutoBanEngine {
         PHYSICS,
         ML,
         BARITONE,
-        XRAY_HEURISTIC
+        XRAY_HEURISTIC,
+        ATTRIBUTE_SWAP
     }
 
     public record EvidenceEntry(
@@ -124,6 +125,9 @@ public final class AutoBanEngine {
         int espStarePoints = 0;
         long lastEspStareMs = -1_000_000_000L;
 
+        int attrSwapPoints = 0;
+        long lastAttrSwapMs = -1_000_000_000L;
+
         final Deque<EvidenceEntry> history = new ArrayDeque<>(MAX_EVIDENCE_HISTORY);
 
         void decayIfStale(long nowMs, long decayMs) {
@@ -135,6 +139,7 @@ public final class AutoBanEngine {
                 baritonePoints = 0;
                 xrayPoints = 0;
                 espStarePoints = 0;
+                attrSwapPoints = 0;
                 history.clear();
             }
         }
@@ -149,7 +154,7 @@ public final class AutoBanEngine {
 
         int consensusScore(AutoBanConfig cfg) {
             int physicsPts = physicsCount * cfg.physicsPointsPerEvent;
-            return physicsPts + mlPoints + baritonePoints + xrayPoints + espStarePoints;
+            return physicsPts + mlPoints + baritonePoints + xrayPoints + espStarePoints + attrSwapPoints;
         }
     }
 
@@ -336,6 +341,12 @@ public final class AutoBanEngine {
                     pe.espStarePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.espStarePoints + cfg.specialistPointsPerEvent);
                     yield true;
                 }
+                case ATTRIBUTE_SWAP -> {
+                    if ((nowMs - pe.lastAttrSwapMs) < cfg.specialistCooldownMs) yield false;
+                    pe.lastAttrSwapMs = nowMs;
+                    pe.attrSwapPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.attrSwapPoints + cfg.specialistPointsPerEvent);
+                    yield true;
+                }
             };
 
             if (!counted) {
@@ -361,10 +372,10 @@ public final class AutoBanEngine {
                     tier = "TIER3_CONSENSUS";
                     reason = String.format(
                         Locale.ROOT,
-                        "Multi-signal consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d)",
+                        "Multi-signal consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d, attrSwap=%d)",
                         score, cfg.consensusScoreRequired,
                         pe.physicsCount * cfg.physicsPointsPerEvent,
-                        pe.mlPoints, pe.baritonePoints, pe.xrayPoints, pe.espStarePoints
+                        pe.mlPoints, pe.baritonePoints, pe.xrayPoints, pe.espStarePoints, pe.attrSwapPoints
                     );
                 }
             }

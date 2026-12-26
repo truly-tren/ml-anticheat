@@ -27,6 +27,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - Velocity grace exemptions for explosions, wind charges, and server teleports.
 - **Specialists & Honeypots:**
   - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
+  - `AttributeSwapDetector` — detects automated/macro attribute-swap round-trips (`SetCarriedItem A→B → Attack → B→A`) with sub-8ms packet-sandwich or low-variance timing detection (lag/ping-gated, ignores normal human swaps).
   - `MiningBehaviorTracker` — hidden-vein X-Ray / CaveFinder heuristic (ignores cave-exposed ores and deduplicates veins).
   - `HoneypotEspTrap` — synthetic client-side hidden bait entity behind solid walls to catch KillAura / ESP / tracers (Paper & Fabric).
   - `HoneypotOreTrap` — targeted fake client-side bait ores for underground X-Ray detection (Paper & Fabric).
@@ -56,10 +57,10 @@ From the repository root:
 # Run core unit tests (including ONNX vs PureJava parity check)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.7.1.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.0.jar
 gradle :paper:build
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.7.1.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.0.jar
 gradle :fabric:build
 ```
 

@@ -70,6 +70,7 @@ public final class PlayerTelemetryState {
     private final PhysicsState physics = new PhysicsState();
     private final MiningBehaviorTracker miningTracker = new MiningBehaviorTracker();
     private final BaritoneDetector baritoneDetector = new BaritoneDetector();
+    private final AttributeSwapDetector attributeSwapDetector = new AttributeSwapDetector();
     private final HoneypotOreTrap honeypotTrap = new HoneypotOreTrap();
     private final HoneypotEspTrap honeypotEspTrap = new HoneypotEspTrap();
 
@@ -152,6 +153,7 @@ public final class PlayerTelemetryState {
     public PhysicsState getPhysics() { return physics; }
     public MiningBehaviorTracker getMiningTracker() { return miningTracker; }
     public BaritoneDetector getBaritoneDetector() { return baritoneDetector; }
+    public AttributeSwapDetector getAttributeSwapDetector() { return attributeSwapDetector; }
     public HoneypotOreTrap getHoneypotTrap() { return honeypotTrap; }
     public HoneypotEspTrap getHoneypotEspTrap() { return honeypotEspTrap; }
 

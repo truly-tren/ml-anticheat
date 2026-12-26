@@ -374,12 +374,22 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 mp.getYRot(0.0f), mp.getXRot(0.0f), mp.hasRotation(),
                 mp.isOnGround(), mp.horizontalCollision(), nowNs
             );
-        } else if (msg instanceof ServerboundSetCarriedItemPacket) {
+        } else if (msg instanceof ServerboundSetCarriedItemPacket sci) {
             st.onSlotSwitch();
+            float ping = sp.connection.latency();
+            float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+            String swapAlert = st.getAttributeSwapDetector().onSlotChange(sci.getSlot(), nowNs, ping, mspt);
+            if (swapAlert != null) {
+                sp.level().getServer().execute(() -> {
+                    emitPhysicsAlert(sp.getGameProfile().name(), swapAlert, ping, mspt);
+                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.ATTRIBUTE_SWAP, swapAlert, ping, mspt);
+                });
+            }
         } else if (msg instanceof ServerboundUseItemOnPacket) {
             st.onBlockPlace();
         } else if (msg instanceof ServerboundAttackPacket atk) {
             int entityId = atk.entityId();
+            st.getAttributeSwapDetector().onAttack(nowNs, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
             sp.level().getServer().execute(() -> {
                 String espHit = st.getHoneypotEspTrap().onAttack(entityId);
                 if (espHit != null) {

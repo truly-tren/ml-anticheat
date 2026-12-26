@@ -59,6 +59,7 @@ public abstract class ServerGamePacketListenerImplMixin {
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
         PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+        st.getAttributeSwapDetector().onAttack(System.nanoTime(), player.connection.latency(), player.level().getServer().getCurrentSmoothedTickTime());
         String espHit = st.getHoneypotEspTrap().onAttack(packet.entityId());
         if (espHit != null) {
             player.connection.send(new ClientboundRemoveEntitiesPacket(packet.entityId()));
@@ -168,7 +169,15 @@ public abstract class ServerGamePacketListenerImplMixin {
         if (player == null || !player.level().getServer().isSameThread()) return;
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
-        engine.getOrCreate(player.getUUID(), player.getGameProfile().name()).onSlotSwitch();
+        PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+        st.onSlotSwitch();
+        float ping = player.connection.latency();
+        float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+        String swapAlert = st.getAttributeSwapDetector().onSlotChange(packet.getSlot(), System.nanoTime(), ping, mspt);
+        if (swapAlert != null) {
+            MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), swapAlert, ping, mspt);
+            MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.ATTRIBUTE_SWAP, swapAlert, ping, mspt);
+        }
     }
 
     @Inject(method = "handleAcceptTeleportPacket", at = @At("TAIL"))
