@@ -35,4 +35,26 @@ class HoneypotUnitTest {
         assertTrue(hit2.alertDetail().contains("CONFIRMED"));
         assertEquals(2, trap.getTotalHits());
     }
+
+    @Test
+    void offAxisApproachKeepsBuriedBaitArmedUntilMined() {
+        HoneypotOreTrap trap = new HoneypotOreTrap();
+        long now = 2_000_000L;
+
+        // Player mining south (fwdX=0, fwdZ=1) from (0, -50, 0); bait placed 5 blocks east & 4 ahead
+        trap.recordPlaced(5, -50, 4, "deepslate_diamond_ore", now, 0.0, 0.0, 0.0, 1.0);
+
+        // X-Ray player turns sideways and breaks the stone block touching the buried bait (4, -50, 4)
+        var expose = trap.onStartBreak(4, -50, 4);
+        assertNull(expose.alertDetail());
+        assertTrue(expose.positionsToRestore().isEmpty(), "Trap must stay armed when approached off-axis");
+        assertEquals(1, trap.activeCount());
+
+        // Very next hit on the revealed bait ore catches them red-handed
+        var caught = trap.onStartBreak(5, -50, 4);
+        assertNotNull(caught.alertDetail());
+        assertTrue(caught.alertDetail().contains("HONEYPOT:XRAY"));
+        assertEquals(1, caught.positionsToRestore().size());
+        assertEquals(0, trap.activeCount());
+    }
 }

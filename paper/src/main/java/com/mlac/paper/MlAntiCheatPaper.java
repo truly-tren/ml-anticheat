@@ -944,7 +944,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         if (bs.is(Blocks.ANCIENT_DEBRIS)) return MiningBehaviorTracker.BlockClass.RARE_DEBRIS;
         if (bs.is(Blocks.EMERALD_ORE) || bs.is(Blocks.DEEPSLATE_EMERALD_ORE)) return MiningBehaviorTracker.BlockClass.RARE_EMERALD;
         if (bs.is(Blocks.GOLD_ORE) || bs.is(Blocks.DEEPSLATE_GOLD_ORE)) return MiningBehaviorTracker.BlockClass.UNCOMMON_GOLD;
-        if (bs.is(Blocks.STONE) || bs.is(Blocks.DEEPSLATE) || bs.is(Blocks.NETHERRACK)) return MiningBehaviorTracker.BlockClass.STONE_FILLER;
+        if (bs.is(Blocks.STONE) || bs.is(Blocks.DEEPSLATE) || bs.is(Blocks.NETHERRACK)
+            || bs.is(Blocks.TUFF) || bs.is(Blocks.GRANITE) || bs.is(Blocks.DIORITE)
+            || bs.is(Blocks.ANDESITE) || bs.is(Blocks.BLACKSTONE) || bs.is(Blocks.BASALT)) {
+            return MiningBehaviorTracker.BlockClass.STONE_FILLER;
+        }
         return MiningBehaviorTracker.BlockClass.OTHER;
     }
 
@@ -961,10 +965,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private static void maybePlaceHoneypotOre(ServerPlayer sp, ServerLevel level, HoneypotOreTrap trap, long nowMs) {
         boolean isNether = level.dimension() == net.minecraft.world.level.Level.NETHER;
         double py = sp.getY();
-        if (isNether ? py > 40.0 : py > 16.0) return;
+        if (isNether ? py > 64.0 : py > 32.0) return;
         if (!trap.canPlace(nowMs, sp.getX(), py, sp.getZ())) return;
 
-        // Pick a side/vertical offset perpendicular to look direction (avoids straight-line strip miners)
+        // Pick a diagonal/side offset off the straight tunnel line so X-Rayers see and steer into it
         double yawRad = Math.toRadians(sp.getYRot());
         double rightX = Math.cos(yawRad);
         double rightZ = Math.sin(yawRad);
@@ -972,7 +976,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         double fwdZ = Math.cos(yawRad);
         int baseSeed = (int) (nowMs ^ sp.getUUID().hashCode());
         int[][] patterns = {
-            {7, 3, 0}, {-7, 3, 0}, {8, 2, -2}, {-8, 2, 2}, {6, 4, 3}, {-6, 4, -3}
+            {5, 4, 0}, {-5, 4, 0}, {6, 3, -1}, {-6, 3, 1}, {4, 5, 1}, {-4, 5, -1}, {7, 3, 0}, {-7, 3, 0}
         };
         for (int i = 0; i < patterns.length; i++) {
             int[] p = patterns[(Math.abs(baseSeed) + i) % patterns.length];
@@ -997,7 +1001,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 oreName = "diamond_ore";
             }
             sp.connection.send(new ClientboundBlockUpdatePacket(cand, fakeOre));
-            trap.recordPlaced(cx, cy, cz, oreName, nowMs);
+            trap.recordPlaced(cx, cy, cz, oreName, nowMs, sp.getX(), sp.getZ(), fwdX, fwdZ);
             return;
         }
     }

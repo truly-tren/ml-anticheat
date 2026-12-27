@@ -100,8 +100,8 @@ public final class MiningBehaviorTracker {
             return null;
         }
 
-        // Signal 1: Direct tunneling into >= 4 completely enclosed rare ore veins
-        if (rareHiddenVeins >= 4) {
+        // Signal 1: Direct tunneling into >= 3 completely enclosed rare ore veins
+        if (rareHiddenVeins >= 3 && shortTunnelHiddenHits >= 2) {
             lastAlertMs = nowMs;
             return String.format(
                 Locale.ROOT,
@@ -111,8 +111,8 @@ public final class MiningBehaviorTracker {
             );
         }
 
-        // Signal 2: Direct tunneling into >= 5 hidden veins of any rare/gold ore with short stone gaps
-        if (totalHiddenVeins >= 5 && shortTunnelHiddenHits >= 4) {
+        // Signal 2: Direct tunneling into >= 4 hidden veins of any rare/gold ore with short stone gaps
+        if (totalHiddenVeins >= 4 && shortTunnelHiddenHits >= 3) {
             lastAlertMs = nowMs;
             return String.format(
                 Locale.ROOT,

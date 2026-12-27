@@ -59,10 +59,10 @@ From the repository root:
 # Run core unit tests (including ONNX vs PureJava parity check)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.10.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.9.jar
 gradle :paper:build
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.10.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.9.jar
 gradle :fabric:build
 ```
 
@@ -106,7 +106,7 @@ python train.py --data dataset.npz \
 
 `trainer/dataset.npz` (16,414 windows, shape `[16414, 64, 38]`, `float32`: 9,849 legit / 6,565 cheat) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` (1,049 windows: test harness + real Wind Burst, Spear Lunge, Mace Elytra PvP, and vanilla Elytra glide gameplay) and `trainer/live_recordings/cheat.jsonl` (565 windows: test harness + real Meteor ElytraFly + real silent-aim KillAura/MultiAura recordings). Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (0 shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.8.10` held-out test set (`n=2,517`), the model achieves `ROC-AUC = 0.999313`, `P = 1.00000`, `R = 0.96185`, and `FPR = 0.0000% (0/1521)` at threshold `0.85` (live-only purged subset `n=285`: `FPR = 0.0000% (0/193)`, `live_cheat_killaura R = 1.00000 (23/23)`; PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
+`train.py` uses a blocked temporal split with a 7-window purge gap (0 shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9` held-out test set (`n=2,517`), the model achieves `ROC-AUC = 0.999313`, `P = 1.00000`, `R = 0.96185`, and `FPR = 0.0000% (0/1521)` at threshold `0.85` (live-only purged subset `n=285`: `FPR = 0.0000% (0/193)`, `live_cheat_killaura R = 1.00000 (23/23)`; PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
 
 ## License
 
