@@ -15,7 +15,9 @@ public final class BaritoneDetector {
     private int sampleCount = 0;
     private int movingTicks = 0;
     private int centerAlignedTicks = 0;
+    private int exactCenterTicks = 0;
     private int cardinalYawTicks = 0;
+    private int cardinalSnapTicks = 0;
     private int pitchLockedTicks = 0;
     private int zeroJitterTicks = 0;
     private double speedSum = 0.0;
@@ -31,6 +33,7 @@ public final class BaritoneDetector {
     private boolean initialized = false;
 
     private int suspicionStreak = 0;
+    private int ultraStraightStreak = 0;
     private long lastAlertMs = -1_000_000L;
 
     public synchronized String tick(
@@ -76,17 +79,24 @@ public final class BaritoneDetector {
         speedSum += horizSpeed;
         speedSqSum += horizSpeed * horizSpeed;
 
-        // Check voxel-center alignment along either travel axis (0.5 ± 0.065)
+        // Check voxel-center alignment along either travel axis (0.5 ± 0.065, plus strict ± 0.015)
         double fracX = Math.abs(x - Math.floor(x) - 0.5);
         double fracZ = Math.abs(z - Math.floor(z) - 0.5);
         if (fracX <= 0.065 || fracZ <= 0.065) {
             centerAlignedTicks++;
         }
+        if (fracX <= 0.015 || fracZ <= 0.015) {
+            exactCenterTicks++;
+        }
 
         // Check cardinal / 45-degree locked yaw (Baritone snaps to multiples of 45°)
         float mod45 = Math.abs(((yaw % 45.0f) + 45.0f) % 45.0f);
-        if (mod45 <= 0.8f || mod45 >= 44.2f) {
+        boolean onCardinal = mod45 <= 0.8f || mod45 >= 44.2f;
+        if (onCardinal) {
             cardinalYawTicks++;
+            if (dYaw >= 20.0f && dPitch <= 0.05f) {
+                cardinalSnapTicks++;
+            }
         }
 
         // Check robotic pitch lock
@@ -111,6 +121,7 @@ public final class BaritoneDetector {
         }
 
         double centerRatio = (double) centerAlignedTicks / movingTicks;
+        double exactCenterRatio = (double) exactCenterTicks / movingTicks;
         double cardinalRatio = (double) cardinalYawTicks / movingTicks;
         double pitchLockRatio = (double) pitchLockedTicks / movingTicks;
         double zeroJitterRatio = (double) zeroJitterTicks / movingTicks;
@@ -125,16 +136,19 @@ public final class BaritoneDetector {
         }
 
         boolean centerLocked = centerRatio >= 0.85;
-        boolean cardinalAndLocked = cardinalRatio >= 0.80 && pitchLockRatio >= 0.90 && zeroJitterRatio >= 0.70;
+        boolean exactCenterLocked = exactCenterRatio >= 0.90;
+        boolean cardinalAndLocked = cardinalRatio >= 0.85 && pitchLockRatio >= 0.95 && zeroJitterRatio >= 0.90;
         boolean constantSpeed = speedMean >= 0.16 && speedStd <= 0.025;
         boolean linearTurn = nonZeroYawTicks >= 6 && yawStepStd <= 0.25 && pitchLockRatio >= 0.92;
-        boolean ultraRobotic = centerLocked && cardinalRatio >= 0.85 && pitchLockRatio >= 0.95 && zeroJitterRatio >= 0.90;
+        boolean roboticSnap = cardinalSnapTicks >= 1 && centerRatio >= 0.70 && pitchLockRatio >= 0.95;
 
         // Reset rolling counters for next 64-moving-tick evaluation
         sampleCount = 0;
         movingTicks = 0;
         centerAlignedTicks = 0;
+        exactCenterTicks = 0;
         cardinalYawTicks = 0;
+        cardinalSnapTicks = 0;
         pitchLockedTicks = 0;
         zeroJitterTicks = 0;
         speedSum = 0.0;
@@ -143,23 +157,31 @@ public final class BaritoneDetector {
         yawStepSum = 0.0;
         yawStepSqSum = 0.0;
 
-        boolean suspicious = ultraRobotic
-            || (centerLocked && cardinalAndLocked && constantSpeed)
-            || (centerLocked && linearTurn)
-            || (cardinalAndLocked && constantSpeed && centerRatio >= 0.70);
+        // Active robotic turning (linear sweeps or exact 45/90° snaps) flags fast.
+        boolean turnSuspicious = (centerLocked && linearTurn) || roboticSnap;
+        // Hands-off straight walking (not moving crosshair at all) is completely normal for humans
+        // walking tunnels/highways, so require sustained exact dead-center lock across ~19+ seconds.
+        boolean straightSuspicious = exactCenterLocked && cardinalAndLocked && constantSpeed;
 
-        if (suspicious) {
+        if (turnSuspicious) {
             suspicionStreak++;
-            if (suspicionStreak >= 2 && (nowMs - lastAlertMs) >= ALERT_COOLDOWN_MS) {
-                lastAlertMs = nowMs;
-                return String.format(
-                    Locale.ROOT,
-                    "BARITONE (center=%.0f%%, cardinal=%.0f%%, pitchLock=%.0f%%, speedStd=%.4f, yawStd=%.2f)",
-                    centerRatio * 100.0, cardinalRatio * 100.0, pitchLockRatio * 100.0, speedStd, yawStepStd
-                );
-            }
         } else {
             suspicionStreak = Math.max(0, suspicionStreak - 1);
+        }
+        if (straightSuspicious) {
+            ultraStraightStreak++;
+        } else {
+            ultraStraightStreak = Math.max(0, ultraStraightStreak - 1);
+        }
+
+        if ((suspicionStreak >= 2 || ultraStraightStreak >= 6) && (nowMs - lastAlertMs) >= ALERT_COOLDOWN_MS) {
+            lastAlertMs = nowMs;
+            return String.format(
+                Locale.ROOT,
+                "BARITONE (center=%.0f%%, exact=%.0f%%, cardinal=%.0f%%, pitchLock=%.0f%%, speedStd=%.4f, yawStd=%.2f)",
+                centerRatio * 100.0, exactCenterRatio * 100.0, cardinalRatio * 100.0,
+                pitchLockRatio * 100.0, speedStd, yawStepStd
+            );
         }
         return null;
     }
@@ -168,7 +190,9 @@ public final class BaritoneDetector {
         sampleCount = 0;
         movingTicks = 0;
         centerAlignedTicks = 0;
+        exactCenterTicks = 0;
         cardinalYawTicks = 0;
+        cardinalSnapTicks = 0;
         pitchLockedTicks = 0;
         zeroJitterTicks = 0;
         speedSum = 0.0;
@@ -177,6 +201,7 @@ public final class BaritoneDetector {
         yawStepSum = 0.0;
         yawStepSqSum = 0.0;
         suspicionStreak = 0;
+        ultraStraightStreak = 0;
         initialized = false;
     }
 }

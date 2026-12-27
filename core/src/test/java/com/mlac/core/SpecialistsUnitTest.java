@@ -58,16 +58,38 @@ class SpecialistsUnitTest {
             assertNull(human.tick(hx, z, hyaw, hpitch, 0.21 + Math.abs(rng.nextGaussian() * 0.03), true, false, false, false, 1000L + t * 50L));
         }
 
+        // Hands-off human holding W straight down a tunnel without touching the mouse (12s) -> ZERO alerts
+        BaritoneDetector handsOff = new BaritoneDetector();
+        double hz = 0.0;
+        for (int t = 0; t < 240; t++) {
+            hz += 0.22;
+            assertNull(handsOff.tick(10.50, hz, 0.0f, 0.0f, 0.22, true, false, false, false, 1000L + t * 50L));
+        }
+
+        // Robotic bot doing exact 90° cardinal snaps while walking voxel-centered -> ALERTS
         BaritoneDetector bot = new BaritoneDetector();
-        double bz = 0.0;
+        double bz = 0.50;
+        double bx = 10.50;
         String alert = null;
         for (int t = 0; t < 200; t++) {
-            bz += 0.22;
-            // Locked squarely on voxel center x=0.5, cardinal yaw=0.0, pitch=0.0, constant speed
-            String res = bot.tick(10.50, bz, 0.0f, 0.0f, 0.22, true, false, false, false, 1000L + t * 50L);
+            float yaw = t < 30 ? 0.0f : (t < 95 ? 90.0f : 0.0f);
+            if (t < 30) {
+                bz += 0.22;
+            } else if (t == 30) {
+                bz = Math.floor(bz) + 0.50;
+                bx += 0.22;
+            } else if (t < 95) {
+                bx += 0.22;
+            } else if (t == 95) {
+                bx = Math.floor(bx) + 0.50;
+                bz += 0.22;
+            } else {
+                bz += 0.22;
+            }
+            String res = bot.tick(bx, bz, yaw, 0.0f, 0.22, true, false, false, false, 1000L + t * 50L);
             if (res != null) alert = res;
         }
-        assertNotNull(alert, "Expected BARITONE alert on robotic voxel-centered cardinal bot");
+        assertNotNull(alert, "Expected BARITONE alert on robotic voxel-centered cardinal-snap bot");
         assertTrue(alert.startsWith("BARITONE"));
     }
 }
