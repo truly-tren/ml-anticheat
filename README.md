@@ -8,10 +8,10 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 
 | Module | Description |
 | --- | --- |
-| `core/` | Shared 64-tick × 38-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
-| `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS and a read-only Netty `ChannelInitializeListenerHolder` packet tap. Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
-| `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`) and jar-in-jar bundled `core` + ONNX Runtime. |
-| `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), prebuilt dataset (`dataset.npz`), live + test-harness telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
+| `core/` | Shared 64-tick × 38-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), hardened Ping/Pong latency tracker (`RttTracker`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
+| `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS, a Netty `ChannelInitializeListenerHolder` packet tap, `ChunkBaitInjector` (packet-level chunk section injection), and authoritative explosion clearing (`EntityExplodeEvent` / `BlockExplodeEvent`). Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
+| `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`), `ChunkBaitInjector` (`ServerCommonPacketListenerImplMixin`), `ServerExplosionMixin`, and jar-in-jar bundled `core` + ONNX Runtime. |
+| `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), synthetic ping/jitter stress evaluator (`eval_jitter.py`), prebuilt dataset (`dataset.npz`), live + test-harness telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
 
 ## Features
 
@@ -20,24 +20,25 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - Bounded off-thread executor queue drops windows under extreme load instead of stalling the server thread.
   - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
   - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
-  - Suppresses ML evaluation during server-verified firework rocket boosts (`onFireworkBoost`) and capped airborne velocity launches (`onVelocityLaunch` / `setServerImpulseActive`) until the 64-tick window clears post-landing, while keeping normal melee knockback active against combat cheats.
+  - Suppresses ML evaluation during server-verified firework rocket boosts (`onFireworkBoost`) and capped **airborne** velocity launches (`onVelocityLaunch` / `setServerImpulseActive`) until the 64-tick window clears post-landing. Grounded impulses and normal/strong melee knockback never lock ML suppression or AutoBan grace indefinitely.
 - **Deterministic Physics Layer (`PhysicsState`):**
   - NoFall verification against real server block collisions (optional real fall damage enforcement).
   - Fly / Hover / Ascend detection with gravity-aware ascend checks (`dy >= prevDy - 0.02`), extended post-glide tail grace (`30t`) for `Elytra → Mace` arcs, and optional safe-ground setback.
   - Firework-aware `ElytraFly` check catching sustained dead-flat hover (`|dy| < 0.015`) and zero-acceleration locked climbs while exempting firework boosts, Riptide, water, vehicles, and lag.
-  - Airborne horizontal Speed, packet Timer rate, FastBreak, and combat Reach checks (respects Spear `DataComponents.ATTACK_RANGE` / `ENTITY_INTERACTION_RANGE`, active launch margins, and a 3D speed margin for fast Mace dives while keeping flat-ground combat strictly at `4.10b`).
+  - **Blatant-only Velocity / Anti-KB check:** tracks server-sent `ClientboundSetEntityMotionPacket` and `ClientboundAddEntityMotionPacket.impulse()` displacement over a ping-compensated window (`clamp(round(ping/50) + 2, 2..12) + 6` ticks) without overwriting pending checks during spam hits. Flags strictly blatant cancellations over 3 consecutive hits (`<= 20%` upward KB with open ceiling, or `>= 0.50 b/t` horizontal blast reduced to `<= 0.05b` with no wall) while exempting ceilings, walls, liquids, climbables, special blocks, shield blocking, elytra, vehicles, `ping > 350ms`/NaN, and server lag (`mspt > 70`).
+  - Combat **Reach** (respects Spear `DataComponents.ATTACK_RANGE` / `ENTITY_INTERACTION_RANGE`, active launch margins, and a 3D speed margin for fast Mace dives), **Hitboxes** (crosshair ray-to-AABB miss check), **NoSlow** (sustained high ground speed while eating/drinking/shielding/drawing bows), airborne horizontal **Speed**, packet **Timer** rate, and **FastBreak** (with `serverMspt`/ping grace).
   - MC 26.4.1 velocity/impulse tracking via `ClientboundAddEntityMotionPacket` (`ServerExplosion` for Wind Burst, Wind Charge, TNT, Crystals, Anchors), magnitude-gated `ClientboundSetEntityMotionPacket`, `ClientboundExplodePacket`, Spear `STAB`, `isIgnoringFallDamageFromCurrentImpulse()`, and `isInPostImpulseGraceTime()`.
 - **Specialists & Honeypots:**
   - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
   - `AttributeSwapDetector` — detects automated/macro attribute-swap round-trips (`SetCarriedItem A→B → Attack → B→A`) with sub-8ms packet-sandwich or low-variance timing detection (lag/ping-gated, ignores normal human swaps).
   - `MiningBehaviorTracker` — hidden-vein X-Ray / CaveFinder heuristic (ignores cave-exposed ores and deduplicates veins).
-  - `HoneypotEspTrap` — synthetic client-side hidden bait entity placed inside solid occluding blocks behind walls (dual eye+feet occlusion verified at spawn, every tick, and on attack; skipped/despawned when gliding, launching, within 8 blocks, or on line of sight) to catch KillAura / ESP / tracers (Paper & Fabric).
-  - `HoneypotOreTrap` — targeted fake client-side bait ores for underground X-Ray detection (Paper & Fabric).
+  - `HoneypotEspTrap` — synthetic client-side hidden bait entity placed inside solid occluding blocks behind walls (dual eye+feet occlusion verified at spawn, every tick, and on attack; skipped/despawned when gliding, airborne-launching, within 8 blocks, or on line of sight) to catch KillAura / ESP / tracers (Paper & Fabric).
+  - `HoneypotOreTrap` + `ChunkBaitInjector` — scatters multiple adaptive fake bait ore veins matching the player's dimension/Y-level/target ore directly inside `ClientboundLevelChunkWithLightPacket` section bytes on chunk load (zero pop-in), and authoritatively clears/restores affected veins on TNT/bed/anchor/crystal explosions even beyond the 64-block explosion packet radius (Paper & Fabric).
 - **Automated Permanent Ban Engine (`AutoBanEngine`):**
   - Evidence-tiered permanent bans (`BAN` default, plus `WAVE` and `SHADOW` modes) with no temp-ban ladder required.
   - **Tier 1:** 2+ hidden ESP bait attacks (`HoneypotEspTrap`) or 2+ distinct buried bait ore hits (`HoneypotOreTrap`).
   - **Tier 2:** Consensus score (`>= 100` points) — 4+ cooldown-separated deterministic physics violations (`25 pts` each) or corroborated signals; ML and each specialist are individually capped at `50`, so probabilistic signals require independent corroboration.
-  - Fail-closed safety gates: MSPT lag freeze + post-lag cooldown, tiered ping gate (`250 ms` normal, `250–600 ms` half weight & 2x cooldown, `> 600 ms` suppressed) backed by hardened Ping/Pong RTT tracking, grace-window gates, one-shot ban latch, server-wide anomaly circuit breaker, and JSONL evidence logs at `evidence/bans.jsonl`.
+  - Fail-closed safety gates: MSPT lag freeze + post-lag cooldown, tiered ping gate (`<= 250 ms` normal, `250–600 ms` half weight & 2× cooldown + 5s honeypot cooldown, `> 600 ms` / NaN suppressed) backed by hardened negative-ID Ping/Pong `RttTracker` (defeats selective KeepAlive spoofing and Pong withholding), grace-window gates (strictly for join/teleport/respawn/gamemode/world-change/bounce blocks — never PvP KB hits), one-shot ban latch, server-wide anomaly circuit breaker, and JSONL evidence logs at `evidence/bans.jsonl`.
 - **Distance-Gated Anti-ESP (`AntiEspState`):**
   - Players closer than `min-distance` (default 16 blocks) remain visible; distant occluded players are hidden with hysteresis and a hard per-update raycast budget.
 
@@ -55,13 +56,13 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 From the repository root:
 
 ```bash
-# Run core unit tests (including ONNX vs PureJava parity check)
+# Run core unit tests (51 tests, including ONNX vs PureJava parity & jitter/Velocity checks)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.9.jar
-gradle :paper:build
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.9.5.jar
+gradle :paper:shadowJar
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.9.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.9.5.jar
 gradle :fabric:build
 ```
 
@@ -83,7 +84,7 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 
 ## Configuration
 
-- **Paper:** `paper/src/main/resources/config.yml` (copied to the plugin data folder on first run). For Paper's built-in ore obfuscation, merge [`paper/paper-world-defaults-antixray.yml`](paper/paper-world-defaults-antixray.yml) into your server's `config/paper-world-defaults.yml`.
+- **Paper:** `paper/src/main/resources/config.yml` (copied to the plugin data folder on first run), including `physics.velocity-*`, `physics.hitbox-*`, `physics.noslow-*`, and `auto-ban.*` settings. For Paper's built-in ore obfuscation, merge [`paper/paper-world-defaults-antixray.yml`](paper/paper-world-defaults-antixray.yml) into your server's `config/paper-world-defaults.yml`.
 - **Fabric:** Configuration JSON files are created under `config/mlac/` on first launch.
 - Custom models can be supplied without rebuilding by placing `model.onnx` or `model_weights.json` inside the plugin/mod data directory.
 
@@ -101,11 +102,27 @@ python generate_dataset.py --out dataset.npz --live-dir live_recordings --seed 4
 python train.py --data dataset.npz \
   --onnx-out ../core/src/main/resources/mlac/model.onnx \
   --weights-out ../core/src/main/resources/mlac/model_weights.json
+
+# Stress-test the exported ONNX model under synthetic ping, jitter, stalls, and latency spikes
+python eval_jitter.py --data dataset.npz --onnx ../core/src/main/resources/mlac/model.onnx
 ```
 
-`trainer/dataset.npz` (16,414 windows, shape `[16414, 64, 38]`, `float32`: 9,849 legit / 6,565 cheat) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` (1,049 windows: test harness + real Wind Burst, Spear Lunge, Mace Elytra PvP, and vanilla Elytra glide gameplay) and `trainer/live_recordings/cheat.jsonl` (565 windows: test harness + real Meteor ElytraFly + real silent-aim KillAura/MultiAura recordings). Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
+`trainer/dataset.npz` (`19,160` windows, shape `[19160, 64, 38]`, `float32`: `12,331` legit / `6,829` cheat / `4,360` live) is included in the repository alongside:
+- `trainer/live_recordings/legit.jsonl` (`3,531` windows: `96` test-harness bot rows + `1,774` `trulyn` windows across Wind Burst, Spear Lunge, Mace Elytra PvP, Elytra glide, and v2 legit gameplay + `1,661` `MakarsBeast` ~190ms high-ping legit PvP windows).
+- `trainer/live_recordings/cheat.jsonl` (`829` windows: `96` test-harness bot rows + `326` `live_cheat_elytra_fly`, `185` `live_cheat_killaura` including standing KillAura+Velocity, `131` `live_cheat_boat_fly`, and `91` `live_cheat_velocity`).
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (0 shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9` held-out test set (`n=2,517`), the model achieves `ROC-AUC = 0.999313`, `P = 1.00000`, `R = 0.96185`, and `FPR = 0.0000% (0/1521)` at threshold `0.85` (live-only purged subset `n=285`: `FPR = 0.0000% (0/193)`, `live_cheat_killaura R = 1.00000 (23/23)`; PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
+Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
+
+`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.5` model (`thr=0.85`):
+- **Overall held-out (`n=3,139`):** `ROC-AUC = 0.999121`, `P = 99.70%`, `R = 96.33%`, `FPR = 0.143% (3/2,103)` (`0.095%` at `thr=0.90`).
+- **Live-only held-out (`n=907`):** `ROC-AUC = 0.994027`, `P = 100.00%`, `R = 81.06%`, `FPR = 0.000% (0/775)`.
+- **Live per-profile highlights:** `live_legit_makarsbeast_pvp` `0/390` FPR (`0.77%` under `high_jitter`/`extreme_spike`), `live_legit_trulyn_v2` / `trulyn` / `elytra_glide` / `elytra_mace` `0.00%` across all jitter tiers, `live_cheat_killaura` `33/33` (`96.97%` `high_jitter`, `93.94%` `extreme_spike`), `live_cheat_velocity` `10/10` (`100%` `high_jitter`, `90.00%` `extreme_spike`), `live_cheat_boat_fly` `20/20` across all tiers, and `live_cheat_elytra_fly` `44/69 (63.77%)`.
+- **Parity:** PyTorch vs ONNX Runtime max abs diff `1.19e-07`.
+
+### Current Limitations
+- Live recordings still come mainly from **2 legit humans** (`trulyn`, `MakarsBeast`) and **1 cheat player** (`trulyn`) across 4 cheat types; broad public-server deployment needs more diverse players and cheat clients.
+- Under synthetic `extreme_spike` latency bursts, `blink_lag_abuse` drops to `0%` and synthetic `anti_knockback_velocity` drops to `16.36%`.
+- Live in-game verification targets Paper `26.4.1`; Fabric shares `:core` and passes compilation, but its mixins still need an equivalent live smoke test.
 
 ## License
 
