@@ -47,6 +47,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -61,6 +62,7 @@ import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.AttackRange;
+import net.minecraft.world.item.component.Fireworks;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.ClipContext;
@@ -416,6 +418,17 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             }
         } else if (msg instanceof ServerboundUseItemOnPacket) {
             st.onBlockPlace();
+        } else if (msg instanceof ServerboundUseItemPacket useItem) {
+            net.minecraft.world.InteractionHand hand = useItem.hand();
+            sp.level().getServer().execute(() -> {
+                if (sp.isFallFlying()) {
+                    ItemStack stack = sp.getItemInHand(hand);
+                    Fireworks fw = stack.get(DataComponents.FIREWORKS);
+                    if (fw != null) {
+                        st.getPhysics().grantFireworkBoost(Math.max(60, (fw.flightDuration() + 1) * 20 + 25));
+                    }
+                }
+            });
         } else if (msg instanceof ServerboundAttackPacket atk) {
             int entityId = atk.entityId();
             st.getAttributeSwapDetector().onAttack(nowNs, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
@@ -614,6 +627,18 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             if (act.setback()) {
                 sp.teleportTo(act.setbackX(), act.setbackY(), act.setbackZ());
                 st.getPhysics().grantGrace(10);
+            }
+
+            // Firework-aware deterministic ElytraFly check (catches hover/constant-climb bypasses)
+            String elytraAlert = st.getPhysics().checkElytraFly(
+                physicsConfig,
+                sp.isFallFlying(), sp.isAutoSpinAttack(),
+                serverGround, inLiquid, isVehicle, allowFlight, levitation, slowFalling,
+                mspt, nowMs
+            );
+            if (elytraAlert != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), elytraAlert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
             }
 
             // Baritone / automated pathing specialist

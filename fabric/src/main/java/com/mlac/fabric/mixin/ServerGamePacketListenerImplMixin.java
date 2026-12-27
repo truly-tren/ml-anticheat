@@ -19,6 +19,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -26,6 +27,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.AttackRange;
+import net.minecraft.world.item.component.Fireworks;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.block.Blocks;
@@ -183,6 +185,19 @@ public abstract class ServerGamePacketListenerImplMixin {
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
         engine.getOrCreate(player.getUUID(), player.getGameProfile().name()).onBlockPlace();
+    }
+
+    @Inject(method = "handleUseItem", at = @At("HEAD"))
+    private void mlac$onUseItem(ServerboundUseItemPacket packet, CallbackInfo ci) {
+        if (player == null || !player.level().getServer().isSameThread() || !player.isFallFlying()) return;
+        AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
+        if (engine == null) return;
+        ItemStack stack = player.getItemInHand(packet.hand());
+        Fireworks fw = stack.get(DataComponents.FIREWORKS);
+        if (fw != null) {
+            PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+            st.getPhysics().grantFireworkBoost(Math.max(60, (fw.flightDuration() + 1) * 20 + 25));
+        }
     }
 
     @Inject(method = "handleSetCarriedItem", at = @At("HEAD"))

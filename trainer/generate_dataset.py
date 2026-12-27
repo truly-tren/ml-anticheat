@@ -172,12 +172,19 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
             w[:, F_GLIDE] = 1.0
             w[:, F_ONGROUND] = 0.0
             sp_base = rng.uniform(0.65, 1.95)
+            # Realistic vanilla Elytra gravity curve / firework climb (varying dy & accel)
+            dy_cur = rng.uniform(-0.35, 0.25)
             for t in range(WINDOW_SIZE):
                 heading += rng.normal(0.0, 0.05)
-                sp = sp_base + rng.normal(0.0, 0.08)
+                sp = max(0.35, sp_base + rng.normal(0.0, 0.12))
                 w[t, F_DX] = np.cos(heading) * sp
                 w[t, F_DZ] = np.sin(heading) * sp
-                w[t, F_DY] = rng.uniform(-0.45, 0.35)
+                if rng.random() < 0.08:
+                    dy_cur += rng.uniform(0.15, 0.55)  # firework/pitch-up pull
+                else:
+                    dy_cur += rng.uniform(-0.10, 0.06)
+                dy_cur = float(np.clip(dy_cur, -1.8, 1.2))
+                w[t, F_DY] = dy_cur
             human_rotation(w, rng, sens_step, 0.8)
         elif mode == "vehicle":
             w[:, F_VEHICLE] = 1.0
@@ -471,6 +478,22 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 last_atk = t
             w[t, F_ATK_INT] = float(min(40, t - last_atk))
 
+    elif profile == "elytra_fly":
+        # Meteor/hacked ElytraFly: gliding with dead-flat hover (dy ~= 0) or constant locked climb (va ~= 0)
+        w[:, F_GLIDE] = 1.0
+        w[:, F_ONGROUND] = 0.0
+        w[:, F_SPEED_MOD] = 1.0
+        apply_network(w, rng, 0.0, 220.0, jitter_scale=1.1)
+        mode = rng.choice(["flat_hover", "flat_hover", "locked_climb"])
+        sp = rng.uniform(0.0, 1.9)
+        const_dy = 0.0 if mode == "flat_hover" else float(rng.uniform(0.10, 0.65))
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.04)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+            w[t, F_DY] = const_dy + rng.normal(0.0, 0.001)
+        human_rotation(w, rng, 0.15, 0.9)
+
     else:  # smooth_aimbot_hybrid / fly_hover / nofall_spoof
         if profile == "fly_hover":
             w[:, F_ONGROUND] = 0.0
@@ -575,14 +598,15 @@ def main() -> None:
         ("idle_building", 0.06),
     ]
     cheat_profiles = [
-        ("rotation_snap_aimbot", 0.16),
-        ("automated_pathing", 0.14),
-        ("impossible_break_cadence", 0.14),
-        ("timer_speed_drift", 0.14),
-        ("smooth_aimbot_hybrid", 0.08),
-        ("fly_hover", 0.11),
-        ("nofall_spoof", 0.11),
-        ("attribute_swap_macro", 0.12),
+        ("rotation_snap_aimbot", 0.15),
+        ("automated_pathing", 0.13),
+        ("impossible_break_cadence", 0.13),
+        ("timer_speed_drift", 0.13),
+        ("smooth_aimbot_hybrid", 0.07),
+        ("fly_hover", 0.10),
+        ("nofall_spoof", 0.10),
+        ("attribute_swap_macro", 0.10),
+        ("elytra_fly", 0.09),
     ]
 
     xs: list[np.ndarray] = []

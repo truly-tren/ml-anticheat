@@ -386,6 +386,18 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 st.getPhysics().grantGrace(10);
             }
 
+            // Firework-aware deterministic ElytraFly check (catches hover/constant-climb bypasses)
+            String elytraAlert = st.getPhysics().checkElytraFly(
+                PHYSICS_CONFIG,
+                sp.isFallFlying(), sp.isAutoSpinAttack(),
+                serverGround, inLiquid, isVehicle, allowFlight, levitation, slowFalling,
+                mspt, nowMs
+            );
+            if (elytraAlert != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), elytraAlert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
+            }
+
             // Baritone / automated pathing specialist
             double hSpeed = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
             String baritoneAlert = st.getBaritoneDetector().tick(

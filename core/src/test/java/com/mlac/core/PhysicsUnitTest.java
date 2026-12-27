@@ -176,4 +176,89 @@ class PhysicsUnitTest {
         flat.reset(0, 64, 0, 0);
         assertNotNull(flat.checkReach(cfg, 4.29f, 3f, t + 100L, 3.0f));
     }
+
+    @Test
+    void elytraFlyDetectsHoverAndLockedClimbWhileExemptingFireworksAndVanillaGlide() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+        ps.reset(0, 120, 0, 0);
+        long t = 1_000L;
+
+        // 1. Meteor-style dead-flat Elytra hover (dy = 0.0) must flag
+        boolean flaggedHover = false;
+        for (int i = 0; i < 20; i++) {
+            ps.tick(cfg, i * 1.0, 120.0, 0, false, false, false, false, true, false, false, false, false, -1, -1, false, 8f, 5f, t + i * 50L);
+            String alert = ps.checkElytraFly(cfg, true, false, false, false, false, false, false, false, 5f, t + i * 50L);
+            if (alert != null && alert.contains("elytra-hover")) flaggedHover = true;
+        }
+        assertTrue(flaggedHover, "Expected FLY (elytra-hover) on sustained flat Elytra hover");
+
+        // 2. Firework boost exempts constant/flat Elytra flight cleanly
+        PhysicsState fw = new PhysicsState();
+        fw.reset(0, 120, 0, 0);
+        fw.grantFireworkBoost(80);
+        for (int i = 0; i < 30; i++) {
+            fw.tick(cfg, i * 1.5, 120.0 + i * 0.5, 0, false, false, false, false, true, false, false, false, false, -1, -1, false, 8f, 5f, t + i * 50L);
+            assertNull(fw.checkElytraFly(cfg, true, false, false, false, false, false, false, false, 5f, t + i * 50L));
+        }
+
+        // 3. Normal vanilla Elytra glide with gravity drift produces zero flags
+        PhysicsState glide = new PhysicsState();
+        glide.reset(0, 150, 0, 0);
+        double gy = 150.0;
+        double gdy = -0.10;
+        for (int i = 0; i < 30; i++) {
+            gdy -= 0.04;
+            gy += gdy;
+            glide.tick(cfg, i * 1.2, gy, 0, false, false, false, false, true, false, false, false, false, -1, -1, false, 8f, 5f, t + i * 50L);
+            assertNull(glide.checkElytraFly(cfg, true, false, false, false, false, false, false, false, 5f, t + i * 50L));
+        }
+
+        // 4. Constant locked zero-accel climb without firework boost must flag
+        PhysicsState climb = new PhysicsState();
+        climb.reset(0, 100, 0, 0);
+        boolean flaggedClimb = false;
+        for (int i = 0; i < 24; i++) {
+            climb.tick(cfg, i * 0.9, 100.0 + i * 0.35, 0, false, false, false, false, true, false, false, false, false, -1, -1, false, 8f, 5f, t + i * 50L);
+            String alert = climb.checkElytraFly(cfg, true, false, false, false, false, false, false, false, 5f, t + i * 50L);
+            if (alert != null && alert.contains("elytra-climb")) flaggedClimb = true;
+        }
+        assertTrue(flaggedClimb, "Expected FLY (elytra-climb) on sustained locked Elytra climb");
+    }
+
+    @Test
+    void elytraToMacePullUpDoesNotFalseSetbackAndRealAscendStillFlags() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+        ps.reset(0, 64, 0, 0);
+        long t = 1_000L;
+
+        // Gliding, then swap Elytra -> Chestplate while coasting upward and decelerating under gravity
+        double y = 80.0;
+        for (int i = 0; i < 6; i++) {
+            y += 0.5;
+            ps.tick(cfg, i * 1.2, y, 0, false, false, false, false, true, false, false, false, false, -1, -1, false, 3f, 5f, t + i * 50L);
+        }
+        double dy = 0.65;
+        for (int i = 6; i < 30; i++) {
+            y += dy;
+            var act = ps.tick(cfg, i * 0.5, y, 0, false, false, false, false, false, false, false, false, false, -1, -1, false, 3f, 5f, t + i * 50L);
+            assertNull(act.alertDetail(), "Unexpected flag during Elytra->Mace deceleration arc at tick " + i + ": " + act.alertDetail());
+            assertFalse(act.setback());
+            dy -= 0.08;
+        }
+
+        // Sustained gravity-defying Fly ascend (constant dy = +0.25) must still flag and set back
+        PhysicsState hacker = new PhysicsState();
+        hacker.reset(0, 64, 0, 0);
+        boolean flagged = false;
+        boolean setback = false;
+        for (int i = 0; i < 25; i++) {
+            var act = hacker.tick(cfg, 0, 64.0 + i * 0.25, 0, false, false, false, false, false, false, false, false, false, -1, -1, false, 5f, 5f, t + i * 50L);
+            if (act.alertDetail() != null && act.alertDetail().startsWith("FLY (ascend")) flagged = true;
+            if (act.setback()) setback = true;
+        }
+        assertTrue(flagged, "Expected FLY (ascend) on sustained gravity-defying upward flight");
+        assertTrue(setback, "Expected setback on proven FLY (ascend)");
+    }
 }

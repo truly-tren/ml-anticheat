@@ -201,7 +201,7 @@ def main() -> None:
         rec = recall_score(val_y_np, preds, zero_division=0)
         prec = precision_score(val_y_np, preds, zero_division=0)
         auc = roc_auc_score(val_y_np, probs)
-        score = auc - 2.0 * fpr
+        score = auc + 0.20 * rec - 1.5 * fpr
         if score > best_score:
             best_score = score
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}

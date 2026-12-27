@@ -18,16 +18,20 @@ public final class PhysicsState {
     private volatile boolean leftGroundAfterLaunch = false;
     private int exemptTailTicks = 0;
     private volatile double lastDy = 0.0;
+    private double prevDy = 0.0;
 
     // NoFall state
     private double trackedFallDist = 0.0;
     private int noFallSpoofTicks = 0;
     private long lastNoFallAlertMs = -1_000_000L;
 
-    // Fly / Hover / Ascend state
+    // Fly / Hover / Ascend / ElytraFly state
     private int airTicks = 0;
     private int hoverStreak = 0;
     private int ascendStreak = 0;
+    private int elytraHoverStreak = 0;
+    private int elytraClimbStreak = 0;
+    private volatile int elytraFireworkGraceTicks = 0;
     private long lastFlyAlertMs = -1_000_000L;
 
     // Blatant airborne speed state
@@ -60,11 +64,15 @@ public final class PhysicsState {
         this.launchGraceCapTicks = 0;
         this.leftGroundAfterLaunch = false;
         this.lastDy = 0.0;
+        this.prevDy = 0.0;
         this.trackedFallDist = 0.0;
         this.noFallSpoofTicks = 0;
         this.airTicks = 0;
         this.hoverStreak = 0;
         this.ascendStreak = 0;
+        this.elytraHoverStreak = 0;
+        this.elytraClimbStreak = 0;
+        this.elytraFireworkGraceTicks = 0;
         this.speedStreak = 0;
         this.pktHead = 0;
         this.pktCount = 0;
@@ -84,8 +92,77 @@ public final class PhysicsState {
         this.knockbackGraceTicks = Math.max(this.knockbackGraceTicks, ticks);
         this.hoverStreak = 0;
         this.ascendStreak = 0;
+        this.elytraHoverStreak = 0;
+        this.elytraClimbStreak = 0;
         this.speedStreak = 0;
         this.noFallSpoofTicks = 0;
+    }
+
+    /**
+     * Records a server-verified firework rocket boost during Elytra flight so legitimate
+     * firework climbs/cruises never trigger the deterministic ElytraFly check.
+     */
+    public void grantFireworkBoost(int ticks) {
+        this.elytraFireworkGraceTicks = Math.max(this.elytraFireworkGraceTicks, ticks);
+        this.elytraHoverStreak = 0;
+        this.elytraClimbStreak = 0;
+    }
+
+    /**
+     * Deterministic ElytraFly check (catches Control/Vanilla/Creative-style Elytra hover
+     * and zero-acceleration constant climbs that bypass hardExempt).
+     * Never fires during firework rocket boosts, Riptide spin attacks, water, vehicles, or lag.
+     */
+    public String checkElytraFly(
+        PhysicsConfig cfg,
+        boolean isFallFlying,
+        boolean isAutoSpinAttack,
+        boolean serverGround,
+        boolean inLiquid,
+        boolean isVehicle,
+        boolean allowFlight,
+        boolean hasLevitation,
+        boolean hasSlowFalling,
+        float serverMspt,
+        long nowMs
+    ) {
+        if (elytraFireworkGraceTicks > 0) {
+            elytraFireworkGraceTicks--;
+        }
+        if (!cfg.enabled || !cfg.flyEnabled || !isFallFlying || isAutoSpinAttack
+            || serverGround || inLiquid || isVehicle || allowFlight || hasLevitation || hasSlowFalling
+            || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace) {
+            elytraHoverStreak = 0;
+            elytraClimbStreak = 0;
+            return null;
+        }
+        if (elytraFireworkGraceTicks > 0) {
+            elytraHoverStreak = 0;
+            elytraClimbStreak = 0;
+            return null;
+        }
+        // Vanilla Elytra gravity changes dy every single tick; sustained |dy| < 0.015 is impossible without hover hacks.
+        if (Math.abs(lastDy) < 0.015) {
+            elytraHoverStreak++;
+            elytraClimbStreak = Math.max(0, elytraClimbStreak - 1);
+        } else if (lastDy > 0.08 && Math.abs(lastDy - prevDy) < 0.004) {
+            // Constant zero-acceleration upward climb without firework boost
+            elytraClimbStreak++;
+            elytraHoverStreak = Math.max(0, elytraHoverStreak - 1);
+        } else {
+            elytraHoverStreak = Math.max(0, elytraHoverStreak - 2);
+            elytraClimbStreak = Math.max(0, elytraClimbStreak - 2);
+        }
+        if ((elytraHoverStreak >= 14 || elytraClimbStreak >= 16)
+            && (nowMs - lastFlyAlertMs) >= cfg.alertCooldownMs) {
+            String reason = elytraHoverStreak >= 14 ? "elytra-hover" : "elytra-climb";
+            int streak = elytraHoverStreak >= 14 ? elytraHoverStreak : elytraClimbStreak;
+            elytraHoverStreak = 0;
+            elytraClimbStreak = 0;
+            lastFlyAlertMs = nowMs;
+            return "FLY (" + reason + ", streak=" + streak + "t, dy=" + round2(lastDy) + ")";
+        }
+        return null;
     }
 
     /**
@@ -170,6 +247,7 @@ public final class PhysicsState {
         double dz = z - lastZ;
         double horizSpeed = Math.hypot(dx, dz);
         updateLastPos(x, y, z);
+        this.prevDy = this.lastDy;
         this.lastDy = dy;
 
         if (hurtActive) {
@@ -182,7 +260,7 @@ public final class PhysicsState {
             || allowFlight || hasLevitation || hasSlowFalling;
 
         if (hardExempt) {
-            exemptTailTicks = 15;
+            exemptTailTicks = Math.max(exemptTailTicks, isGliding ? 30 : 15);
             trackedFallDist = 0.0;
             noFallSpoofTicks = 0;
             airTicks = 0;
@@ -271,7 +349,8 @@ public final class PhysicsState {
                     hoverStreak = Math.max(0, hoverStreak - 2);
                 }
 
-                if (airTicks >= minAir && dy > 0.06) {
+                // Only count upward motion that defies gravity (real Fly ascend), not natural ballistic deceleration
+                if (airTicks >= minAir && dy > 0.06 && dy >= prevDy - 0.02) {
                     ascendStreak++;
                 } else {
                     ascendStreak = Math.max(0, ascendStreak - 1);

@@ -4,7 +4,7 @@ plugins {
 
 allprojects {
     group = "com.mlac"
-    version = "1.8.3"
+    version = "1.8.4"
 
     repositories {
         mavenCentral()
