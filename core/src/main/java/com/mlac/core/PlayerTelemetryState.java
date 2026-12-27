@@ -391,6 +391,23 @@ public final class PlayerTelemetryState {
         return false;
     }
 
+    /**
+     * Returns true when ML inference is suppressed (e.g. during Mace/Spear launches)
+     * but /mlac record is active and should still save the window for training/debugging.
+     */
+    public synchronized boolean shouldRecordSuppressedWindow(int evalStride) {
+        if (recordLabel == null || !isMlSuppressed()) return false;
+        if (filledRows >= FeatureSchema.WINDOW_SIZE && ticksSinceEval >= Math.max(1, evalStride)) {
+            ticksSinceEval = 0;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized float getLastYaw() { return lastYaw; }
+    public synchronized float getLastPitch() { return lastPitch; }
+    public synchronized float getLastAngVel() { return lastAngVel; }
+
     private void clearTickAccumulators() {
         pendingHasPos = false;
         pendingHasRot = false;

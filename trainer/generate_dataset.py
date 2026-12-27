@@ -845,6 +845,31 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 w[hit_t, F_TANG] = rng.uniform(1.0, 9.0)
             hit_t += dur + int(rng.integers(5, 13))
 
+    elif profile == "silent_killaura_multiaura":
+        # Real-world silent-aim KillAura / MultiAura: hits targets far off-crosshair (up to 160 deg)
+        # and at rapid intervals (4-8 ticks) with small/normal visible camera rotation.
+        w[:, F_SPEED_MOD] = rng.choice([1.0, 1.3])
+        w[:, F_MFLAGS] = rng.choice([0.0, 1.0])
+        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.1)
+        human_rotation(w, rng, 0.15, 0.85)
+        sp = rng.uniform(0.05, 0.30)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.08)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        cad = int(rng.integers(4, 9))
+        last_atk = -cad
+        for t in range(WINDOW_SIZE):
+            if (t - last_atk) >= max(4, cad + int(rng.integers(-1, 2))):
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(2.2, 5.2)
+                w[t, F_TANG] = rng.uniform(24.0, 160.0) if rng.random() < 0.72 else rng.uniform(8.0, 24.0)
+                if rng.random() < 0.35:
+                    w[t, F_GCD_YAW] = rng.uniform(0.25, 0.49)
+                    w[t, F_GCD_PITCH] = rng.uniform(0.25, 0.49)
+                last_atk = t
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+
     elif profile == "elytra_fly":
         # Meteor/hacked ElytraFly: gliding with dead-flat hover (dy ~= 0) or constant locked climb (va ~= 0)
         w[:, F_GLIDE] = 1.0
@@ -1003,20 +1028,21 @@ def main() -> None:
         ("combat_mobility_vanilla", 0.07),
     ]
     cheat_profiles = [
-        ("rotation_snap_aimbot", 0.10),
-        ("automated_pathing", 0.08),
-        ("impossible_break_cadence", 0.09),
-        ("timer_speed_drift", 0.09),
+        ("rotation_snap_aimbot", 0.09),
+        ("silent_killaura_multiaura", 0.08),
+        ("automated_pathing", 0.07),
+        ("impossible_break_cadence", 0.08),
+        ("timer_speed_drift", 0.08),
         ("smooth_aimbot_hybrid", 0.05),
-        ("fly_hover", 0.08),
+        ("fly_hover", 0.07),
         ("nofall_spoof", 0.07),
-        ("attribute_swap_macro", 0.06),
+        ("attribute_swap_macro", 0.05),
         ("attribute_swap_jitter_macro", 0.05),
-        ("elytra_fly", 0.08),
+        ("elytra_fly", 0.07),
         ("water_walk_jesus", 0.06),
         ("scaffold_snap_bridge", 0.06),
         ("blink_lag_abuse", 0.06),
-        ("anti_knockback_velocity", 0.07),
+        ("anti_knockback_velocity", 0.06),
     ]
 
     xs: list[np.ndarray] = []

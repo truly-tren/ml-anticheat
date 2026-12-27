@@ -50,6 +50,14 @@ physics:
   reach-enabled: true
   max-reach: 4.1
   max-reach-high-ping: 4.5
+  # Combat Hitboxes check (crosshair ray-to-AABB miss distance; active even during Mace/Spear launches)
+  hitbox-enabled: true
+  hitbox-max-miss: 0.55
+  hitbox-streak: 3
+  # NoSlow check (high ground speed while eating/drinking/blocking/bow charging)
+  noslow-enabled: true
+  noslow-min-use-ticks: 6
+  noslow-streak: 8
   # FastBreak instant check (non-instamine solid blocks only)
   fastbreak-enabled: true
   min-break-ratio: 0.50

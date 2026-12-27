@@ -31,6 +31,16 @@ public final class PhysicsConfig {
     public float maxReach = 4.1f;
     public float maxReachHighPing = 4.5f;
 
+    // Combat Hitboxes check (crosshair ray-to-AABB miss distance)
+    public boolean hitboxEnabled = true;
+    public float hitboxMaxMiss = 0.55f;
+    public int hitboxStreak = 3;
+
+    // NoSlow check (sustained high ground speed while eating/drinking/blocking/drawing bow)
+    public boolean noSlowEnabled = true;
+    public int noSlowMinUseTicks = 6;
+    public int noSlowStreak = 8;
+
     // FastBreak instant check (non-instamine solid blocks only)
     public boolean fastBreakEnabled = true;
     public float minBreakRatio = 0.50f;

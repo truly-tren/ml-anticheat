@@ -204,4 +204,30 @@ class CoreUnitTest {
         assertEquals(1.0f, win[prev + FeatureSchema.F_HAS_SLOW_FALLING], 1e-5f);
         assertEquals(0.0f, win[prev + FeatureSchema.F_HURT_ACTIVE], 1e-5f);
     }
+
+    @Test
+    void recordingStillCapturesWindowsDuringLaunchSuppression() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "SpearUser", cfg);
+        st.onTeleportOrReset(0, 64, 0, 0, 0, 0);
+        st.setRecordLabel("cheat");
+
+        for (int t = 1; t <= 85; t++) {
+            st.onMovePacket(t * 0.3, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            st.flushTick(t * 0.3, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 10f, 8f, 10);
+        }
+
+        // Launch suppresses ML evaluation, but recording must still trigger on stride
+        st.onVelocityLaunch(36, 70, 120);
+        assertTrue(st.isMlSuppressed());
+        boolean recordedWhileSuppressed = false;
+        for (int t = 86; t <= 105; t++) {
+            st.onMovePacket(t * 0.6, 68, 0, true, 0, 0, true, false, false, t * 50_000_000L);
+            assertFalse(st.flushTick(t * 0.6, 68, 0, 0, 0, false, false, false, false, false, false, false, 1.0f, 0f, 10f, 8f, 10));
+            if (st.shouldRecordSuppressedWindow(10)) {
+                recordedWhileSuppressed = true;
+            }
+        }
+        assertTrue(recordedWhileSuppressed, "Expected /mlac record to keep saving windows during suppressed Mace/Spear launches");
+    }
 }

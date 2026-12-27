@@ -140,6 +140,19 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
         });
     }
 
+    /**
+     * Records a window to JSONL without running ML scoring or firing alerts/punishments.
+     * Used during /mlac record while ML evaluation is suppressed by verified launches.
+     */
+    public void submitRecordOnly(PlayerTelemetryState state, float[] window, float pingMs, float serverMspt) {
+        String label = state.getRecordLabel();
+        if (label == null || dataDir == null) return;
+        String sessionId = state.getRecordSessionId();
+        String playerId = state.getPlayerId().toString();
+        String name = state.getPlayerName();
+        executor.execute(() -> writeRecordedWindow(label, name, playerId, sessionId, pingMs, serverMspt, window));
+    }
+
     private void writeRecordedWindow(String label, String playerName, String playerId, String sessionId, float pingMs, float serverMspt, float[] window) {
         try {
             Path dir = dataDir.resolve("recordings");

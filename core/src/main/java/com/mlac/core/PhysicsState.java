@@ -46,8 +46,13 @@ public final class PhysicsState {
     private int timerStreak = 0;
     private long lastTimerAlertMs = -1_000_000L;
 
-    // Reach & FastBreak
+    // Reach, Hitboxes, NoSlow & FastBreak
     private long lastReachAlertMs = -1_000_000L;
+    private int hitboxStreak = 0;
+    private long lastHitboxFlagMs = -1_000_000L;
+    private long lastHitboxAlertMs = -1_000_000L;
+    private int noSlowStreak = 0;
+    private long lastNoSlowAlertMs = -1_000_000L;
     private int fastBreakStreak = 0;
     private long lastBreakAlertMs = -1_000_000L;
 
@@ -79,6 +84,8 @@ public final class PhysicsState {
         this.pktHead = 0;
         this.pktCount = 0;
         this.timerStreak = 0;
+        this.hitboxStreak = 0;
+        this.noSlowStreak = 0;
         this.fastBreakStreak = 0;
     }
 
@@ -98,6 +105,7 @@ public final class PhysicsState {
         this.elytraClimbStreak = 0;
         this.speedStreak = 0;
         this.noFallSpoofTicks = 0;
+        this.noSlowStreak = 0;
     }
 
     /**
@@ -445,6 +453,92 @@ public final class PhysicsState {
         if (eyeToBoxDist > limit && (nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
             lastReachAlertMs = nowMs;
             return "REACH (" + round2(eyeToBoxDist) + "b > " + round2(limit) + "b)";
+        }
+        return null;
+    }
+
+    /**
+     * Checks combat Hitboxes expansion by verifying the player's look ray actually passes
+     * near the target's real bounding box (works even during Mace/Spear/Wind Burst launches).
+     */
+    public String checkHitbox(
+        PhysicsConfig cfg,
+        float rayMissDist,
+        float centerDist,
+        float extraHitboxMargin,
+        float lastAngVelDeg,
+        float pingMs,
+        float serverMspt,
+        long nowMs
+    ) {
+        if (!cfg.enabled || !cfg.hitboxEnabled || serverMspt > cfg.maxMsptGrace) {
+            return null;
+        }
+        // Very close-range body hits can legitimately flick past center while overlapping slightly
+        if (centerDist <= 1.85f && rayMissDist < 1.25f) {
+            return null;
+        }
+        if (lastHitboxFlagMs > 0L && (nowMs - lastHitboxFlagMs) > 15_000L) {
+            hitboxStreak = 0;
+        }
+
+        double speed3d = Math.sqrt(lastHorizSpeed * lastHorizSpeed + lastDy * lastDy);
+        float pingTol = pingMs > 200f ? 0.55f : (pingMs > 120f ? 0.30f : 0.12f);
+        float speedTol = (float) Math.min(1.0, speed3d * 0.45);
+        float flickTol = lastAngVelDeg > 25f ? (float) Math.min(0.45, (lastAngVelDeg - 25f) * 0.012f) : 0f;
+        float limit = cfg.hitboxMaxMiss + Math.max(0f, extraHitboxMargin) + pingTol + speedTol + flickTol;
+
+        if (rayMissDist > limit) {
+            lastHitboxFlagMs = nowMs;
+            // Massive impossible expansion counts faster
+            hitboxStreak += (rayMissDist > limit + 1.1f) ? 2 : 1;
+            if (hitboxStreak >= Math.max(1, cfg.hitboxStreak) && (nowMs - lastHitboxAlertMs) >= cfg.alertCooldownMs) {
+                lastHitboxAlertMs = nowMs;
+                int s = hitboxStreak;
+                hitboxStreak = 0;
+                return "HITBOX (miss=" + round2(rayMissDist) + "b > " + round2(limit) + "b, streak=" + s + ")";
+            }
+        } else {
+            hitboxStreak = Math.max(0, hitboxStreak - 1);
+        }
+        return null;
+    }
+
+    /**
+     * Checks NoSlow cheats: sustained high ground speed while actively using an item
+     * (eating, drinking, shield blocking, bow/crossbow charging).
+     */
+    public String checkNoSlow(
+        PhysicsConfig cfg,
+        boolean usingItem,
+        int ticksUsingItem,
+        boolean serverGround,
+        boolean inLiquid,
+        boolean isGliding,
+        boolean isVehicle,
+        int speedAmp,
+        float pingMs,
+        float serverMspt,
+        long nowMs
+    ) {
+        if (!cfg.enabled || !cfg.noSlowEnabled || !usingItem || ticksUsingItem < cfg.noSlowMinUseTicks
+            || !serverGround || inLiquid || isGliding || isVehicle
+            || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace) {
+            noSlowStreak = 0;
+            return null;
+        }
+        double speedMult = 1.0 + (speedAmp >= 0 ? 0.25 * (speedAmp + 1) : 0.0);
+        double maxUseSpeed = 0.19 * speedMult + (pingMs > 150f ? 0.04 : 0.0);
+        if (lastHorizSpeed > maxUseSpeed) {
+            noSlowStreak++;
+            if (noSlowStreak >= Math.max(1, cfg.noSlowStreak) && (nowMs - lastNoSlowAlertMs) >= cfg.alertCooldownMs) {
+                lastNoSlowAlertMs = nowMs;
+                int s = noSlowStreak;
+                noSlowStreak = 0;
+                return "NOSLOW (speed=" + round2(lastHorizSpeed) + "b/t > " + round2(maxUseSpeed) + ", streak=" + s + "t)";
+            }
+        } else {
+            noSlowStreak = Math.max(0, noSlowStreak - 1);
         }
         return null;
     }

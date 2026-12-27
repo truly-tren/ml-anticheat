@@ -505,12 +505,22 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     st.onAttack(dist, ang);
                     float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
                     float ping = sp.connection.latency();
+                    float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                    long atkNowMs = System.currentTimeMillis();
                     float allowedReach = allowedBaseReach(sp);
-                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, System.currentTimeMillis(), allowedReach);
+                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, atkNowMs, allowedReach);
                     if (reachAlert != null) {
-                        float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
                         emitPhysicsAlert(sp.getGameProfile().name(), reachAlert, ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, reachAlert, ping, mspt);
+                    }
+                    double rayLen = Math.max(boxDist + 2.0, allowedReach + 1.0);
+                    float missCur = TargetMath.rayDistanceToBox(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot(), rayLen, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+                    float missPrev = TargetMath.rayDistanceToBox(eye.x, eye.y, eye.z, st.getLastYaw(), st.getLastPitch(), rayLen, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+                    float rayMiss = Math.min(missCur, missPrev);
+                    String hbAlert = st.getPhysics().checkHitbox(physicsConfig, rayMiss, dist, extraHitboxMargin(sp), st.getLastAngVel(), ping, mspt, atkNowMs);
+                    if (hbAlert != null) {
+                        emitPhysicsAlert(sp.getGameProfile().name(), hbAlert, ping, mspt);
+                        recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, hbAlert, ping, mspt);
                     }
                 } else {
                     st.onAttack(0f, 0f);
@@ -581,6 +591,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             } else if (action == ServerboundPlayerActionPacket.Action.STAB) {
                 long stabNowMs = System.currentTimeMillis();
                 sp.level().getServer().execute(() -> {
+                    st.onAttack(0f, 0f);
                     if (hasLungeSpear(sp) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                         st.markLungeSpearHeld(stabNowMs);
                         st.onVelocityLaunch(36, 70, 120);
@@ -690,6 +701,18 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
             }
 
+            // Deterministic NoSlow check (eating/drinking/shielding/bow charging at high ground speed)
+            String noSlowAlert = st.getPhysics().checkNoSlow(
+                physicsConfig,
+                sp.isUsingItem(), sp.getTicksUsingItem(),
+                serverGround, inLiquid, isGliding, isVehicle,
+                speedAmp, pingMs, mspt, nowMs
+            );
+            if (noSlowAlert != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), noSlowAlert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, noSlowAlert, pingMs, mspt);
+            }
+
             // Baritone / automated pathing specialist
             double hSpeed = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
             String baritoneAlert = st.getBaritoneDetector().tick(
@@ -720,6 +743,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             );
             if (ready) {
                 engine.submitWindow(st, st.copyWindow(), pingMs, mspt);
+            } else if (st.shouldRecordSuppressedWindow(stride)) {
+                engine.submitRecordOnly(st, st.copyWindow(), pingMs, mspt);
             }
         }
 
@@ -887,6 +912,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             reach = Math.max(reach, ar.effectiveMaxRange(sp) + ar.hitboxMargin());
         }
         return (float) reach;
+    }
+
+    private static float extraHitboxMargin(ServerPlayer sp) {
+        AttackRange ar = sp.getMainHandItem().get(DataComponents.ATTACK_RANGE);
+        return ar != null ? Math.max(0f, ar.hitboxMargin()) : 0f;
     }
 
     private static boolean hasLungeSpear(ServerPlayer sp) {
@@ -1176,6 +1206,12 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         pc.reachEnabled = getConfig().getBoolean("physics.reach-enabled", pc.reachEnabled);
         pc.maxReach = (float) getConfig().getDouble("physics.max-reach", pc.maxReach);
         pc.maxReachHighPing = (float) getConfig().getDouble("physics.max-reach-high-ping", pc.maxReachHighPing);
+        pc.hitboxEnabled = getConfig().getBoolean("physics.hitbox-enabled", pc.hitboxEnabled);
+        pc.hitboxMaxMiss = (float) getConfig().getDouble("physics.hitbox-max-miss", pc.hitboxMaxMiss);
+        pc.hitboxStreak = getConfig().getInt("physics.hitbox-streak", pc.hitboxStreak);
+        pc.noSlowEnabled = getConfig().getBoolean("physics.noslow-enabled", pc.noSlowEnabled);
+        pc.noSlowMinUseTicks = getConfig().getInt("physics.noslow-min-use-ticks", pc.noSlowMinUseTicks);
+        pc.noSlowStreak = getConfig().getInt("physics.noslow-streak", pc.noSlowStreak);
         pc.fastBreakEnabled = getConfig().getBoolean("physics.fastbreak-enabled", pc.fastBreakEnabled);
         pc.minBreakRatio = (float) getConfig().getDouble("physics.min-break-ratio", pc.minBreakRatio);
         pc.minExpectedBreakTicks = (float) getConfig().getDouble("physics.min-expected-break-ticks", pc.minExpectedBreakTicks);

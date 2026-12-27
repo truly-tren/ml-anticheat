@@ -262,4 +262,70 @@ class PhysicsUnitTest {
         assertTrue(flagged, "Expected FLY (ascend) on sustained gravity-defying upward flight");
         assertTrue(setback, "Expected setback on proven FLY (ascend)");
     }
+
+    @Test
+    void hitboxCheckCatchesExpandedHitboxesWithoutFlaggingLegitOrSpearHits() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+        ps.reset(0, 64, 0, 0);
+        long t = 20_000L;
+
+        // Ray directly hitting a box in front (south, yaw=0) returns 0.0
+        assertEquals(0f, TargetMath.rayDistanceToBox(0, 65.62, 0, 0f, 0f, 6.0, -0.3, 64.0, 2.7, 0.3, 65.8, 3.3), 1e-4f);
+        // Ray pointing 25 deg off target at 3.0m misses by ~0.97m outside 0.3m half-width
+        float miss = TargetMath.rayDistanceToBox(0, 65.62, 0, 25f, 0f, 6.0, -0.3, 64.0, 2.7, 0.3, 65.8, 3.3);
+        assertTrue(miss > 0.85f, "Expected significant miss distance, got " + miss);
+
+        // 1. Direct legit hits never flag
+        for (int i = 0; i < 6; i++) {
+            assertNull(ps.checkHitbox(cfg, 0.0f, 3.0f, 0f, 5f, 30f, 10f, t + i * 600L));
+        }
+        // 2. Close-range body flick (< 1.85m) never flags
+        for (int i = 0; i < 6; i++) {
+            assertNull(ps.checkHitbox(cfg, 0.9f, 1.5f, 0f, 30f, 30f, 10f, t + 4_000L + i * 500L));
+        }
+        // 3. Spear hitbox margin (+0.5) protects slightly off-center legit Spear hits
+        for (int i = 0; i < 4; i++) {
+            assertNull(ps.checkHitbox(cfg, 1.0f, 3.5f, 0.5f, 10f, 30f, 10f, t + 8_000L + i * 500L));
+        }
+        // 4. Repeated blatant Hitboxes misses (1.2m off real box) flag even during Mace/Spear launch grace
+        ps.grantVelocityGrace(40, 100);
+        String alert = null;
+        for (int i = 0; i < 3; i++) {
+            String res = ps.checkHitbox(cfg, 1.2f, 3.2f, 0f, 5f, 20f, 8f, t + 12_000L + i * 600L);
+            if (res != null) alert = res;
+        }
+        assertNotNull(alert);
+        assertTrue(alert.startsWith("HITBOX ("));
+    }
+
+    @Test
+    void noSlowCatchesFullSpeedItemUseWhileIgnoringMomentumCarryoverAndSlowWalk() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+        ps.reset(0, 64, 0, 0);
+        long t = 50_000L;
+
+        // First 5 ticks of momentum carryover after starting to eat must NOT flag
+        for (int i = 1; i <= 5; i++) {
+            ps.tick(cfg, i * 0.28, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            assertNull(ps.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L));
+        }
+        // Legitimate slowed ground movement while eating (~0.08 b/t) must NOT flag
+        for (int i = 6; i <= 20; i++) {
+            ps.tick(cfg, 1.4 + (i - 5) * 0.08, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            assertNull(ps.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L));
+        }
+        // Sustained full sprint speed (0.28 b/t) while using item past tick 6 MUST flag
+        PhysicsState hacker = new PhysicsState();
+        hacker.reset(0, 64, 0, 0);
+        String alert = null;
+        for (int i = 1; i <= 18; i++) {
+            hacker.tick(cfg, i * 0.28, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            String res = hacker.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L);
+            if (res != null) alert = res;
+        }
+        assertNotNull(alert);
+        assertTrue(alert.startsWith("NOSLOW ("));
+    }
 }

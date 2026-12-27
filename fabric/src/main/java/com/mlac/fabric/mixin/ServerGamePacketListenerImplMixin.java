@@ -93,12 +93,22 @@ public abstract class ServerGamePacketListenerImplMixin {
             st.onAttack(dist, ang);
             float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
             float ping = player.connection.latency();
+            float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+            long atkNowMs = System.currentTimeMillis();
             float allowedReach = mlac$allowedBaseReach(player);
-            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, System.currentTimeMillis(), allowedReach);
+            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, atkNowMs, allowedReach);
             if (reachAlert != null) {
-                float mspt = player.level().getServer().getCurrentSmoothedTickTime();
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reachAlert, ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, reachAlert, ping, mspt);
+            }
+            double rayLen = Math.max(boxDist + 2.0, allowedReach + 1.0);
+            float missCur = TargetMath.rayDistanceToBox(eye.x, eye.y, eye.z, player.getYRot(), player.getXRot(), rayLen, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+            float missPrev = TargetMath.rayDistanceToBox(eye.x, eye.y, eye.z, st.getLastYaw(), st.getLastPitch(), rayLen, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+            float rayMiss = Math.min(missCur, missPrev);
+            String hbAlert = st.getPhysics().checkHitbox(MlAntiCheatFabric.getPhysicsConfig(), rayMiss, dist, mlac$extraHitboxMargin(player), st.getLastAngVel(), ping, mspt, atkNowMs);
+            if (hbAlert != null) {
+                MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), hbAlert, ping, mspt);
+                MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, hbAlert, ping, mspt);
             }
         } else {
             st.onAttack(0f, 0f);
@@ -170,6 +180,7 @@ public abstract class ServerGamePacketListenerImplMixin {
             st.onAbortBreak();
         } else if (action == ServerboundPlayerActionPacket.Action.STAB) {
             long stabNowMs = System.currentTimeMillis();
+            st.onAttack(0f, 0f);
             if (mlac$hasLungeSpear(player) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                 st.markLungeSpearHeld(stabNowMs);
                 st.onVelocityLaunch(36, 70, 120);
@@ -258,6 +269,11 @@ public abstract class ServerGamePacketListenerImplMixin {
             reach = Math.max(reach, ar.effectiveMaxRange(sp) + ar.hitboxMargin());
         }
         return (float) reach;
+    }
+
+    private static float mlac$extraHitboxMargin(ServerPlayer sp) {
+        AttackRange ar = sp.getMainHandItem().get(DataComponents.ATTACK_RANGE);
+        return ar != null ? Math.max(0f, ar.hitboxMargin()) : 0f;
     }
 
     private static boolean mlac$hasLungeSpear(ServerPlayer sp) {

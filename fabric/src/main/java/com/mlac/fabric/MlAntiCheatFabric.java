@@ -437,6 +437,18 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
             }
 
+            // Deterministic NoSlow check (eating/drinking/shielding/bow charging at high ground speed)
+            String noSlowAlert = st.getPhysics().checkNoSlow(
+                PHYSICS_CONFIG,
+                sp.isUsingItem(), sp.getTicksUsingItem(),
+                serverGround, inLiquid, isGliding, isVehicle,
+                speedAmp, pingMs, mspt, nowMs
+            );
+            if (noSlowAlert != null) {
+                emitPhysicsAlert(sp.getGameProfile().name(), noSlowAlert, pingMs, mspt);
+                recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, noSlowAlert, pingMs, mspt);
+            }
+
             // Baritone / automated pathing specialist
             double hSpeed = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
             String baritoneAlert = st.getBaritoneDetector().tick(
@@ -467,6 +479,8 @@ public final class MlAntiCheatFabric implements ModInitializer {
             );
             if (ready) {
                 ENGINE.submitWindow(st, st.copyWindow(), pingMs, mspt);
+            } else if (st.shouldRecordSuppressedWindow(stride)) {
+                ENGINE.submitRecordOnly(st, st.copyWindow(), pingMs, mspt);
             }
         }
 
