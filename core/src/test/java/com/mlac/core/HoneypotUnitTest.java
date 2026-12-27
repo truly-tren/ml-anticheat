@@ -138,4 +138,30 @@ class HoneypotUnitTest {
         assertFalse(trap.canInjectChunk(2, 3, 0.0, -40.0, 0.0));
         assertTrue(trap.canInjectChunk(4, 0, 0.0, -40.0, 0.0));
     }
+
+    @Test
+    void explosionClearsNearbyAndCraterWallBaitVeinsWithoutFalseFlags() {
+        HoneypotOreTrap trap = new HoneypotOreTrap();
+        long now = 6_000_000L;
+
+        // Near bed-blast crater (radius=5 -> clear radius=9): 2-block vein 7 blocks away
+        trap.recordPlacedVein(
+            List.of(new int[]{7, 15, 0}, new int[]{8, 15, 0}),
+            "ancient_debris", now, true, 0, 0, 1, 0
+        );
+        // Far unaffected vein 40 blocks away
+        trap.recordPlacedVein(
+            List.of(new int[]{40, 15, 0}, new int[]{41, 15, 0}),
+            "ancient_debris", now, true, 0, 0, 1, 0
+        );
+
+        var restored = trap.onExplosion(0.5, 15.5, 0.5, 5.0f);
+        assertEquals(2, restored.size(), "Expected the entire crater-side vein to be restored");
+        assertEquals(1, trap.activeCount(), "Far vein must remain active");
+
+        // Mining the cleared coordinate after the explosion must never flag
+        var afterBlast = trap.onStartBreak(7, 15, 0);
+        assertNull(afterBlast.alertDetail());
+        assertEquals(0, trap.getTotalHits());
+    }
 }

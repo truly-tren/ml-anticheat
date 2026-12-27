@@ -444,6 +444,17 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                                         st.onVelocityLaunch(36, 70, 140);
                                         if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
                                     }
+                                    // Clear & restore any bait veins inside or bordering the blast crater (TNT, beds, anchors, etc.)
+                                    var restore = st.getHoneypotTrap().onExplosion(c.x, c.y, c.z, exp.radius());
+                                    if (!restore.isEmpty()) {
+                                        sp.level().getServer().execute(() -> {
+                                            ServerLevel lvl = sp.level();
+                                            for (int[] rp : restore) {
+                                                BlockPos restorePos = new BlockPos(rp[0], rp[1], rp[2]);
+                                                sp.connection.send(new ClientboundBlockUpdatePacket(restorePos, lvl.getBlockState(restorePos)));
+                                            }
+                                        });
+                                    }
                                 }
                             }
                         }

@@ -336,6 +336,38 @@ public final class HoneypotOreTrap {
         return new MineReaction(alert, toRestore != null ? toRestore : List.of());
     }
 
+    /**
+     * Clears and returns every bait block belonging to any vein within {@code radius + 4.0}
+     * blocks of an explosion center (TNT, beds, respawn anchors, creepers, crystals, etc.)
+     * so legitimate players never see or mine exposed fake ores in blast craters.
+     */
+    public synchronized List<int[]> onExplosion(double cx, double cy, double cz, float radius) {
+        if (active.isEmpty()) return List.of();
+        double clearR = Math.max(0.0, Float.isFinite(radius) ? radius : 4.0) + 4.0;
+        double clearRSq = clearR * clearR;
+
+        List<int[]> toRestore = null;
+        Iterator<BaitVein> it = active.iterator();
+        while (it.hasNext()) {
+            BaitVein v = it.next();
+            boolean hit = false;
+            for (int[] c : v.blocks) {
+                if (distSq(c[0] + 0.5, c[1] + 0.5, c[2] + 0.5, cx, cy, cz) <= clearRSq) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                it.remove();
+                if (toRestore == null) toRestore = new ArrayList<>(v.blocks.size());
+                for (int[] c : v.blocks) {
+                    toRestore.add(new int[]{c[0], c[1], c[2]});
+                }
+            }
+        }
+        return toRestore != null ? toRestore : List.of();
+    }
+
     public synchronized List<int[]> drainAll() {
         if (active.isEmpty()) return List.of();
         List<int[]> out = new ArrayList<>();

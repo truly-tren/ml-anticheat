@@ -8,9 +8,12 @@ import io.netty.channel.ChannelFutureListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -86,13 +89,26 @@ public abstract class ServerCommonPacketListenerImplMixin {
         } else if (packet instanceof ClientboundExplodePacket exp) {
             Vec3 c = exp.center();
             double r = exp.radius() * 2.0 + 8.0;
+            PlayerTelemetryState st = engine.get(sp.getUUID());
             if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
-                PlayerTelemetryState st = engine.get(sp.getUUID());
                 if (st != null) {
                     st.onVelocityLaunch(36, 70, 140);
                 }
                 if (MlAntiCheatFabric.getAutoBanEngine() != null) {
                     MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
+                }
+            }
+            // Clear & restore any bait veins inside or bordering the blast crater (TNT, beds, anchors, etc.)
+            if (st != null) {
+                var restore = st.getHoneypotTrap().onExplosion(c.x, c.y, c.z, exp.radius());
+                if (!restore.isEmpty()) {
+                    sp.level().getServer().execute(() -> {
+                        ServerLevel lvl = sp.level();
+                        for (int[] rp : restore) {
+                            BlockPos restorePos = new BlockPos(rp[0], rp[1], rp[2]);
+                            sp.connection.send(new ClientboundBlockUpdatePacket(restorePos, lvl.getBlockState(restorePos)));
+                        }
+                    });
                 }
             }
         }
