@@ -57,10 +57,10 @@ From the repository root:
 # Run core unit tests (including ONNX vs PureJava parity check)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.5.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.6.jar
 gradle :paper:build
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.5.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.6.jar
 gradle :fabric:build
 ```
 

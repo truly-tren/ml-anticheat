@@ -196,7 +196,7 @@ public abstract class ServerGamePacketListenerImplMixin {
         Fireworks fw = stack.get(DataComponents.FIREWORKS);
         if (fw != null) {
             PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
-            st.getPhysics().grantFireworkBoost(Math.max(60, (fw.flightDuration() + 1) * 20 + 25));
+            st.onFireworkBoost(Math.max(60, (fw.flightDuration() + 1) * 20 + 25));
         }
     }
 

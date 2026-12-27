@@ -67,6 +67,7 @@ public final class PlayerTelemetryState {
     // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Burst/Charge, TNT, Crystals)
     private int mlVelocitySuppressTicks = 0;
     private int mlAirborneSuppressCapTicks = 0;
+    private int mlFireworkSuppressTicks = 0;
     private boolean leftGroundDuringLaunch = false;
     private long lastLungeSpearMs = -1_000_000L;
 
@@ -194,6 +195,7 @@ public final class PlayerTelemetryState {
         graceTicksRemaining = Math.max(graceTicksRemaining, graceTicks);
         mlVelocitySuppressTicks = 0;
         mlAirborneSuppressCapTicks = 0;
+        mlFireworkSuppressTicks = 0;
         leftGroundDuringLaunch = false;
         initialized = true;
         gcdTracker.reset();
@@ -341,8 +343,16 @@ public final class PlayerTelemetryState {
         }
         ticksSinceEval++;
 
+        boolean suppressed = false;
         if (mlVelocitySuppressTicks > 0) {
             mlVelocitySuppressTicks--;
+            suppressed = true;
+        }
+        if (mlFireworkSuppressTicks > 0) {
+            mlFireworkSuppressTicks--;
+            suppressed = true;
+        }
+        if (suppressed) {
             return false;
         }
         if (filledRows >= FeatureSchema.WINDOW_SIZE && ticksSinceEval >= Math.max(1, evalStride)) {
@@ -451,7 +461,18 @@ public final class PlayerTelemetryState {
         return lastLungeSpearMs > 0L && (nowMs - lastLungeSpearMs) <= windowMs;
     }
 
+    /**
+     * Records a server-verified firework rocket boost during Elytra flight.
+     * Grants ElytraFly physics grace and suppresses ML until the rocket burn + 64-tick window clear.
+     * Hacked ElytraFly never consumes firework rockets, so detection remains unaffected.
+     */
+    public synchronized void onFireworkBoost(int boostTicks) {
+        physics.grantFireworkBoost(boostTicks);
+        mlFireworkSuppressTicks = Math.max(mlFireworkSuppressTicks, Math.min(160, boostTicks + 64));
+        ticksSinceEval = 0;
+    }
+
     public synchronized boolean isMlSuppressed() {
-        return mlVelocitySuppressTicks > 0;
+        return mlVelocitySuppressTicks > 0 || mlFireworkSuppressTicks > 0;
     }
 }

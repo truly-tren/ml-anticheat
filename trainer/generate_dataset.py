@@ -126,10 +126,11 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         w[:, F_MFLAGS] = 1.0 if sprint else rng.choice([0.0, -0.5])
 
         jump_phase = -1
+        straight_walk = rng.random() < 0.25
         for t in range(WINDOW_SIZE):
-            heading += rng.normal(0.0, 0.08)
-            sp = speed * rng.uniform(0.85, 1.08)
-            if jump_phase < 0 and rng.random() < 0.08:
+            heading += rng.normal(0.0, 0.01 if straight_walk else 0.08)
+            sp = speed * rng.uniform(0.95 if straight_walk else 0.85, 1.04 if straight_walk else 1.08)
+            if not straight_walk and jump_phase < 0 and rng.random() < 0.08:
                 jump_phase = 0
             if jump_phase >= 0:
                 w[t, F_ONGROUND] = 0.0
@@ -141,11 +142,11 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                     jump_phase = -1
             w[t, F_DX] = np.cos(heading) * sp
             w[t, F_DZ] = np.sin(heading) * sp
-        human_rotation(w, rng, sens_step, chaos=1.0)
-        apply_network(w, rng, 15.0, 110.0, jitter_scale=1.0)
+        human_rotation(w, rng, sens_step, chaos=0.4 if straight_walk else 1.0)
+        apply_network(w, rng, 0.0, 110.0, jitter_scale=1.0)
 
     elif profile == "stairs_water_elytra_vehicle":
-        mode = rng.choice(["stairs", "water", "elytra", "vehicle", "climb"])
+        mode = rng.choice(["stairs", "water", "elytra", "elytra_swap", "vehicle", "climb"])
         if mode == "stairs":
             w[:, F_SPEED_MOD] = 1.3
             w[:, F_MFLAGS] = 1.0
@@ -186,6 +187,27 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 dy_cur = float(np.clip(dy_cur, -1.8, 1.2))
                 w[t, F_DY] = dy_cur
             human_rotation(w, rng, sens_step, 0.8)
+        elif mode == "elytra_swap":
+            # Legit repeated Elytra <-> Chestplate swapping mid-air (ballistic gravity / momentum arcs)
+            w[:, F_ONGROUND] = 0.0
+            period = int(rng.choice([6, 8, 12, 16, 20, 28]))
+            sp_base = rng.uniform(0.35, 1.65)
+            dy_cur = rng.uniform(-0.35, 0.45)
+            for t in range(WINDOW_SIZE):
+                gliding = (t % period) < (period // 2)
+                w[t, F_GLIDE] = 1.0 if gliding else 0.0
+                if t % (period // 2) == 0:
+                    w[t, F_SLOT] = float(rng.choice([1.0, 2.0]))
+                heading += rng.normal(0.0, 0.07)
+                sp = max(0.18, sp_base * (1.0 if gliding else 0.72) + rng.normal(0.0, 0.08))
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                # Always changes under gravity (never flat dy=0 hover)
+                dy_cur = dy_cur - rng.uniform(0.04, 0.09)
+                if dy_cur < -1.35:
+                    dy_cur = rng.uniform(0.15, 0.55)
+                w[t, F_DY] = dy_cur
+            human_rotation(w, rng, sens_step, 1.0)
         elif mode == "vehicle":
             w[:, F_VEHICLE] = 1.0
             w[:, F_ONGROUND] = 1.0

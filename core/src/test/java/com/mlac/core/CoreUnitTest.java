@@ -147,4 +147,27 @@ class CoreUnitTest {
         }
         assertTrue(resumed, "ML should resume evaluation cleanly after launch clears window");
     }
+
+    @Test
+    void fireworkBoostSuppressesMlUntilBurnAndWindowClear() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "Rocketeer", cfg);
+        st.onTeleportOrReset(0, 120, 0, 0, 0, 0);
+
+        for (int t = 1; t <= 64; t++) {
+            st.onMovePacket(t * 1.2, 120, 0, true, 0, 0, true, false, false, t * 50_000_000L);
+            st.flushTick(t * 1.2, 120, 0, 0, 0, false, false, false, true, false, false, false, 1.0f, 0f, 3f, 4f, 10);
+        }
+
+        st.onFireworkBoost(65); // 65 + 64 = 129 suppressed ticks
+        assertTrue(st.isMlSuppressed());
+        for (int t = 65; t <= 193; t++) {
+            st.onMovePacket(t * 1.5, 120, 0, true, 0, 0, true, false, false, t * 50_000_000L);
+            assertFalse(
+                st.flushTick(t * 1.5, 120, 0, 0, 0, false, false, false, true, false, false, false, 1.0f, 0f, 3f, 4f, 10),
+                "ML must remain suppressed during firework boost at tick " + t
+            );
+        }
+        assertFalse(st.isMlSuppressed());
+    }
 }

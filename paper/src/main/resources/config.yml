@@ -1,4 +1,4 @@
-# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.8.5 Hybrid ML + Physics + Auto-Ban
+# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.8.6 Hybrid ML + Physics + Auto-Ban
 # Standalone ML feeds into AutoBanEngine (punishment-action: AUTOBAN).
 # Deterministic physics checks enforce real fall damage on NoFall spoofs and set back proven Fly/Speed.
 
