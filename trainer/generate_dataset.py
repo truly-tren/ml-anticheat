@@ -172,6 +172,22 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         elif mode == "elytra":
             w[:, F_GLIDE] = 1.0
             w[:, F_ONGROUND] = 0.0
+            if rng.random() < 0.40:
+                # Vanilla Elytra steady-state equilibrium/terminal glide (lift + drag = gravity, pitch ~0 to -10 deg)
+                eq_dy = float(rng.uniform(-0.22, -0.055))
+                eq_sp = float(rng.uniform(0.32, 1.05))
+                apply_network(w, rng, 0.0, 140.0, jitter_scale=1.1)
+                for t in range(WINDOW_SIZE):
+                    pkts = max(0.0, w[t, F_PKTS_TICK])
+                    mult = min(2.0, pkts)
+                    heading += rng.normal(0.0, 0.015)
+                    w[t, F_DX] = np.cos(heading) * eq_sp * mult
+                    w[t, F_DZ] = np.sin(heading) * eq_sp * mult
+                    w[t, F_DY] = (eq_dy + rng.normal(0.0, 0.004)) * mult
+                if rng.random() < 0.50:
+                    human_rotation(w, rng, sens_step, 0.35)
+                apply_kinematics(w)
+                return w
             sp_base = rng.uniform(0.65, 1.95)
             # Realistic vanilla Elytra gravity curve / firework climb (varying dy & accel)
             dy_cur = rng.uniform(-0.35, 0.25)
