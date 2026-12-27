@@ -116,23 +116,111 @@ def main() -> None:
     y = data["y"].astype(np.float32)
     meta = data["meta"]
     is_live = data["is_live"].astype(bool) if "is_live" in data.files else np.zeros(len(y), dtype=bool)
+    groups = data["groups"] if "groups" in data.files else np.array([f"fallback::{meta[i]}::{i}" for i in range(len(y))])
+    seqs = data["seq"].astype(np.int32) if "seq" in data.files else np.zeros(len(y), dtype=np.int32)
 
     rng = np.random.default_rng(args.seed)
 
-    # Stratified leak-free split per profile (live windows are split BEFORE any train-only upsampling)
+    # 1) Synthetic profiles: independent random windows, stratified random split per profile.
+    # 2) Live recordings: BLOCKED TEMPORAL SPLIT per session/run with a purge gap so overlapping
+    #    sliding windows NEVER appear across train, val, and test.
+    PURGE_GAP = 7  # >= 64 ticks / 10-tick stride (guarantees zero shared ticks across boundaries)
     train_idx, val_idx, test_idx = [], [], []
-    for prof in sorted(set(str(p) for p in meta)):
-        idx = np.where(meta == prof)[0]
-        rng.shuffle(idx)
-        nt = int(len(idx) * 0.70)
-        nv = int(len(idx) * 0.15)
-        train_idx.append(idx[:nt])
-        val_idx.append(idx[nt:nt + nv])
-        test_idx.append(idx[nt + nv:])
+    purged_count = 0
 
-    train_idx = np.concatenate(train_idx)
-    val_idx = np.concatenate(val_idx)
-    test_idx = np.concatenate(test_idx)
+    for prof in sorted(set(str(p) for p in meta)):
+        prof_idx = np.where(meta == prof)[0]
+        live_in_prof = prof_idx[is_live[prof_idx]]
+        synth_in_prof = prof_idx[~is_live[prof_idx]]
+
+        if len(synth_in_prof) > 0:
+            rng.shuffle(synth_in_prof)
+            nt = int(len(synth_in_prof) * 0.70)
+            nv = int(len(synth_in_prof) * 0.15)
+            train_idx.append(synth_in_prof[:nt])
+            val_idx.append(synth_in_prof[nt:nt + nv])
+            test_idx.append(synth_in_prof[nt + nv:])
+
+        if len(live_in_prof) > 0:
+            # Group contiguous recording runs by group ID, preserving chronological order inside each run
+            prof_groups = sorted(set(str(g) for g in groups[live_in_prof]))
+            if len(prof_groups) >= 5:
+                # Enough independent sessions/runs: split whole sessions so no run spans two splits
+                rng.shuffle(prof_groups)
+                nt_g = max(1, int(round(len(prof_groups) * 0.65)))
+                nv_g = max(1, int(round(len(prof_groups) * 0.15)))
+                train_g = set(prof_groups[:nt_g])
+                val_g = set(prof_groups[nt_g:nt_g + nv_g])
+                test_g = set(prof_groups[nt_g + nv_g:])
+                if not test_g and len(val_g) > 1:
+                    test_g.add(val_g.pop())
+                for g in prof_groups:
+                    g_idx = live_in_prof[groups[live_in_prof] == g]
+                    if g in train_g:
+                        train_idx.append(g_idx)
+                    elif g in val_g:
+                        val_idx.append(g_idx)
+                    else:
+                        test_idx.append(g_idx)
+            else:
+                # Fewer sessions/runs: split chronologically inside each run with a purge gap at boundaries
+                for g in prof_groups:
+                    g_idx = live_in_prof[groups[live_in_prof] == g]
+                    order = np.argsort(seqs[g_idx])
+                    g_idx = g_idx[order]
+                    m = len(g_idx)
+                    if m < (PURGE_GAP * 2 + 12):
+                        # Too short to safely carve val/test with purge gaps: keep whole run in train
+                        train_idx.append(g_idx)
+                        continue
+                    tr_end = int(m * 0.60)
+                    va_start = tr_end + PURGE_GAP
+                    va_end = va_start + max(4, int(m * 0.15))
+                    te_start = va_end + PURGE_GAP
+                    if te_start >= m:
+                        # Fall back to train + purged test if run is medium-sized
+                        te_start = tr_end + PURGE_GAP
+                        if te_start < m:
+                            train_idx.append(g_idx[:tr_end])
+                            test_idx.append(g_idx[te_start:])
+                            purged_count += te_start - tr_end
+                        else:
+                            train_idx.append(g_idx)
+                    else:
+                        train_idx.append(g_idx[:tr_end])
+                        val_idx.append(g_idx[va_start:va_end])
+                        test_idx.append(g_idx[te_start:])
+                        purged_count += (va_start - tr_end) + (te_start - va_end)
+
+    train_idx = np.concatenate(train_idx) if train_idx else np.array([], dtype=int)
+    val_idx = np.concatenate(val_idx) if val_idx else np.array([], dtype=int)
+    test_idx = np.concatenate(test_idx) if test_idx else np.array([], dtype=int)
+
+    # Sanity check: ensure zero identical live windows cross train/val/test boundaries
+    def _overlap_pairs(idx_a: np.ndarray, idx_b: np.ndarray) -> int:
+        live_a = idx_a[is_live[idx_a]]
+        live_b = idx_b[is_live[idx_b]]
+        if len(live_a) == 0 or len(live_b) == 0:
+            return 0
+        # Hash rounded 64x34 rows to catch shared overlapping slices quickly
+        def _slice_hashes(indices: np.ndarray) -> set[bytes]:
+            h = set()
+            for i in indices:
+                row = np.round(X[i], 4)
+                h.add(row[0:16].tobytes())
+                h.add(row[48:64].tobytes())
+            return h
+        ha = _slice_hashes(live_a)
+        hb = _slice_hashes(live_b)
+        return len(ha & hb)
+
+    leaked_tr_va = _overlap_pairs(train_idx, val_idx)
+    leaked_tr_te = _overlap_pairs(train_idx, test_idx)
+    leaked_va_te = _overlap_pairs(val_idx, test_idx)
+    print(
+        f"Blocked temporal split (purge_gap={PURGE_GAP}, purged={purged_count} live windows) | "
+        f"shared 16-tick chunks train-val={leaked_tr_va}, train-test={leaked_tr_te}, val-test={leaked_va_te}"
+    )
 
     X_train, y_train = X[train_idx], y[train_idx]
     live_train_mask = is_live[train_idx]
@@ -153,8 +241,12 @@ def main() -> None:
 
     X_val, y_val = X[val_idx], y[val_idx]
     X_test, y_test, meta_test = X[test_idx], y[test_idx], meta[test_idx]
+    is_live_test = is_live[test_idx]
     n_train = len(y_train)
-    print(f"Split sizes: train={n_train}, val={len(y_val)}, test={len(y_test)} (zero live leakage)")
+    print(
+        f"Split sizes: train={n_train}, val={len(y_val)} (live={int(is_live[val_idx].sum())}), "
+        f"test={len(y_test)} (live={int(is_live_test.sum())})"
+    )
 
     # Fit z-score normalization on training set only
     mean = X_train.mean(axis=(0, 1))
@@ -215,19 +307,29 @@ def main() -> None:
     with torch.no_grad():
         test_probs = model(torch.from_numpy(X_test)).squeeze(1).numpy()
     test_y = y_test.astype(int)
-    print("\n=== Held-Out Test Set Evaluation ===")
-    print(f"ROC-AUC: {roc_auc_score(test_y, test_probs):.6f}")
-    for thr in (0.50, 0.75, 0.85, 0.90):
-        pred = (test_probs >= thr).astype(int)
-        fp = int(((pred == 1) & (test_y == 0)).sum())
-        neg = int((test_y == 0).sum())
-        fpr = fp / max(1, neg)
-        print(
-            f"thr={thr:.2f} | P={precision_score(test_y, pred, zero_division=0):.5f} "
-            f"| R={recall_score(test_y, pred, zero_division=0):.5f} "
-            f"| F1={f1_score(test_y, pred, zero_division=0):.5f} "
-            f"| FPR={fpr*100:.4f}% ({fp}/{neg})"
-        )
+    def _print_eval_block(title: str, yt: np.ndarray, probs: np.ndarray) -> None:
+        print(f"\n=== {title} (n={len(yt)}, legit={int((yt == 0).sum())}, cheat={int((yt == 1).sum())}) ===")
+        if len(set(yt.tolist())) >= 2:
+            print(f"ROC-AUC: {roc_auc_score(yt, probs):.6f}")
+        for thr in (0.50, 0.75, 0.85, 0.90):
+            pred = (probs >= thr).astype(int)
+            fp = int(((pred == 1) & (yt == 0)).sum())
+            neg = int((yt == 0).sum())
+            fpr = fp / max(1, neg)
+            print(
+                f"thr={thr:.2f} | P={precision_score(yt, pred, zero_division=0):.5f} "
+                f"| R={recall_score(yt, pred, zero_division=0):.5f} "
+                f"| F1={f1_score(yt, pred, zero_division=0):.5f} "
+                f"| FPR={fpr*100:.4f}% ({fp}/{neg})"
+            )
+
+    _print_eval_block("Held-Out Test Set (Overall)", test_y, test_probs)
+    if (~is_live_test).any():
+        _print_eval_block("Held-Out Test Set (Synthetic Only)", test_y[~is_live_test], test_probs[~is_live_test])
+    if is_live_test.any():
+        _print_eval_block("Held-Out Test Set (Live Only - Purged Time Blocks)", test_y[is_live_test], test_probs[is_live_test])
+        print("  NOTE: Current live_recordings/ comes mainly from 1 player (trulyn) + test bots.")
+        print("        Real production confidence requires recording many distinct legit players & real cheat clients.")
 
     print("\n=== Per-Profile Breakdown (thr=0.85) ===")
     pred85 = (test_probs >= 0.85).astype(int)

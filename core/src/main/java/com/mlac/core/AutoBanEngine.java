@@ -78,6 +78,12 @@ public final class AutoBanEngine {
     ) {}
 
     private static final int MAX_EVIDENCE_HISTORY = 24;
+    private static final String EVIDENCE_FILE = "bans.jsonl";
+    private static final String PENDING_WAVES_FILE = "pending_waves.jsonl";
+
+    private static final String STATUS_SHADOW = "SHADOW";
+    private static final String STATUS_WAVE_PENDING = "WAVE_PENDING";
+    private static final String STATUS_EXECUTED = "EXECUTED";
 
     private volatile AutoBanConfig config;
     private final Path dataDir;
@@ -169,6 +175,7 @@ public final class AutoBanEngine {
         this.logger = logger;
         this.executeBanCallback = executeBanCallback;
         loadKnownBannedIds();
+        loadPendingWaveBans();
     }
 
     public AutoBanConfig getConfig() {
@@ -221,6 +228,16 @@ public final class AutoBanEngine {
             );
             return true;
         }
+        // Keep one-shot ban latch if this player still has a queued WAVE ban awaiting execution
+        for (BanDecision bd : pendingWaveBans) {
+            if (playerId.equals(bd.playerId())) {
+                PlayerEvidence pe = players.computeIfAbsent(playerId, k -> new PlayerEvidence());
+                synchronized (pe) {
+                    pe.bannedLatched = true;
+                }
+                break;
+            }
+        }
         return false;
     }
 
@@ -243,6 +260,9 @@ public final class AutoBanEngine {
 
     private boolean removePendingAndBreakerMarks(UUID playerId) {
         boolean removedPending = pendingWaveBans.removeIf(bd -> playerId.equals(bd.playerId()));
+        if (removedPending) {
+            savePendingWaveBans();
+        }
         synchronized (breakerLock) {
             recentTriggers.removeIf(tm -> playerId.equals(tm.playerId()));
         }
@@ -416,18 +436,23 @@ public final class AutoBanEngine {
         }
 
         totalBansTriggered.incrementAndGet();
-        writeEvidenceRecord(decision);
 
         switch (decision.mode()) {
-            case SHADOW -> logger.accept(
-                "[MLAC] [AUTO-BAN SHADOW] Would permanently ban " + decision.playerName()
-                    + " [" + decision.tier() + "]: " + decision.reason()
-            );
+            case SHADOW -> {
+                writeEvidenceRecord(decision, STATUS_SHADOW);
+                logger.accept(
+                    "[MLAC] [AUTO-BAN SHADOW] Would permanently ban " + decision.playerName()
+                        + " [" + decision.tier() + "]: " + decision.reason()
+                );
+            }
             case WAVE -> {
                 if (decision.executeAtMs() <= nowMs) {
+                    writeEvidenceRecord(decision, STATUS_EXECUTED);
                     markExecutedAndCallback(decision);
                 } else {
                     pendingWaveBans.add(decision);
+                    savePendingWaveBans();
+                    writeEvidenceRecord(decision, STATUS_WAVE_PENDING);
                     long delayMin = Math.max(1L, (decision.executeAtMs() - nowMs) / 60_000L);
                     logger.accept(
                         "[MLAC] [AUTO-BAN WAVE] Queued permanent ban for " + decision.playerName()
@@ -435,7 +460,10 @@ public final class AutoBanEngine {
                     );
                 }
             }
-            case BAN -> markExecutedAndCallback(decision);
+            case BAN -> {
+                writeEvidenceRecord(decision, STATUS_EXECUTED);
+                markExecutedAndCallback(decision);
+            }
         }
 
         return decision;
@@ -467,7 +495,9 @@ public final class AutoBanEngine {
             }
         }
         if (due != null) {
+            savePendingWaveBans();
             for (BanDecision bd : due) {
+                writeEvidenceRecord(bd, STATUS_EXECUTED);
                 markExecutedAndCallback(bd);
                 executed++;
             }
@@ -513,7 +543,7 @@ public final class AutoBanEngine {
 
     private void loadKnownBannedIds() {
         if (dataDir == null) return;
-        Path file = dataDir.resolve("evidence").resolve("bans.jsonl");
+        Path file = dataDir.resolve("evidence").resolve(EVIDENCE_FILE);
         if (!Files.isRegularFile(file)) return;
         synchronized (evidenceLock) {
             try {
@@ -522,8 +552,7 @@ public final class AutoBanEngine {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> obj = gson.fromJson(line, Map.class);
                     if (obj == null) continue;
-                    Object modeObj = obj.get("mode");
-                    if ("SHADOW".equals(modeObj)) continue;
+                    if (!isExecutedRecord(obj)) continue;
                     Object idObj = obj.get("playerId");
                     if (idObj instanceof String s) {
                         try {
@@ -537,9 +566,81 @@ public final class AutoBanEngine {
         }
     }
 
+    private static boolean isExecutedRecord(Map<String, Object> obj) {
+        Object statusObj = obj.get("status");
+        if (statusObj instanceof String status) {
+            return STATUS_EXECUTED.equals(status);
+        }
+        // Backwards compatibility with older bans.jsonl rows lacking a status field
+        Object modeObj = obj.get("mode");
+        if ("SHADOW".equals(modeObj)) return false;
+        if ("BAN".equals(modeObj)) return true;
+        if ("WAVE".equals(modeObj)) {
+            Object tierObj = obj.get("tier");
+            return tierObj instanceof String tier && tier.startsWith("TIER1_");
+        }
+        return false;
+    }
+
+    private void loadPendingWaveBans() {
+        if (dataDir == null) return;
+        Path file = dataDir.resolve("evidence").resolve(PENDING_WAVES_FILE);
+        if (!Files.isRegularFile(file)) return;
+        Set<UUID> seen = ConcurrentHashMap.newKeySet();
+        int loaded = 0;
+        synchronized (evidenceLock) {
+            try {
+                for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                    if (line.isBlank()) continue;
+                    BanDecision bd = gson.fromJson(line, BanDecision.class);
+                    if (bd == null || bd.playerId() == null) continue;
+                    if (knownBannedIds.contains(bd.playerId())) continue;
+                    if (!seen.add(bd.playerId())) continue;
+                    pendingWaveBans.add(bd);
+                    PlayerEvidence pe = players.computeIfAbsent(bd.playerId(), k -> new PlayerEvidence());
+                    synchronized (pe) {
+                        pe.bannedLatched = true;
+                    }
+                    loaded++;
+                }
+            } catch (Exception e) {
+                logger.accept("[MLAC] Failed to load pending wave bans: " + e.getMessage());
+            }
+        }
+        if (loaded > 0) {
+            logger.accept("[MLAC] Reloaded " + loaded + " pending WAVE ban(s) from disk.");
+        }
+    }
+
+    private void savePendingWaveBans() {
+        if (dataDir == null) return;
+        synchronized (evidenceLock) {
+            try {
+                Path dir = dataDir.resolve("evidence");
+                Path file = dir.resolve(PENDING_WAVES_FILE);
+                if (pendingWaveBans.isEmpty()) {
+                    Files.deleteIfExists(file);
+                    return;
+                }
+                Files.createDirectories(dir);
+                try (BufferedWriter bw = Files.newBufferedWriter(
+                    file, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING
+                )) {
+                    for (BanDecision bd : pendingWaveBans) {
+                        bw.write(gson.toJson(bd));
+                        bw.newLine();
+                    }
+                }
+            } catch (IOException e) {
+                logger.accept("[MLAC] Failed to persist pending wave bans: " + e.getMessage());
+            }
+        }
+    }
+
     private boolean purgeEvidenceRecords(UUID playerId) {
         if (dataDir == null || playerId == null) return false;
-        Path file = dataDir.resolve("evidence").resolve("bans.jsonl");
+        Path file = dataDir.resolve("evidence").resolve(EVIDENCE_FILE);
         if (!Files.isRegularFile(file)) return false;
         String target = playerId.toString();
         synchronized (evidenceLock) {
@@ -582,13 +683,14 @@ public final class AutoBanEngine {
         }
     }
 
-    private void writeEvidenceRecord(BanDecision decision) {
+    private void writeEvidenceRecord(BanDecision decision, String status) {
         if (dataDir == null) return;
         try {
             Path dir = dataDir.resolve("evidence");
             Files.createDirectories(dir);
-            Path file = dir.resolve("bans.jsonl");
+            Path file = dir.resolve(EVIDENCE_FILE);
             Map<String, Object> row = new LinkedHashMap<>();
+            row.put("status", status);
             row.put("playerId", decision.playerId().toString());
             row.put("playerName", decision.playerName());
             row.put("mode", decision.mode().name());

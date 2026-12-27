@@ -179,4 +179,55 @@ class AutoBanUnitTest {
         assertTrue(waveEngine.clearPlayer(dodger));
         assertEquals(0, waveEngine.status(t + 30_000L).pendingWaveBans());
     }
+
+    @Test
+    void pendingWaveBanSurvivesServerRestartAndIsNotPurgedOnRejoin(@TempDir Path tempDir) throws Exception {
+        AutoBanConfig waveCfg = new AutoBanConfig();
+        waveCfg.mode = "WAVE";
+        waveCfg.waveMinDelayMs = 60_000L;
+        waveCfg.waveMaxDelayMs = 60_000L;
+
+        List<AutoBanEngine.BanDecision> beforeBans = new ArrayList<>();
+        AutoBanEngine engine = new AutoBanEngine(waveCfg, tempDir, s -> {}, beforeBans::add);
+
+        UUID cheater = UUID.randomUUID();
+        long t = 6_000_000L;
+        for (int i = 0; i < 6; i++) {
+            engine.recordSignal(cheater, "WaveCheater", AutoBanEngine.SignalType.PHYSICS, "fly " + i, 40f, 10f, 50, t + i * 5_000L);
+        }
+        assertEquals(0, beforeBans.size());
+        assertEquals(1, engine.status(t + 30_000L).pendingWaveBans());
+        assertFalse(engine.isKnownBanned(cheater));
+
+        Path pendingFile = tempDir.resolve("evidence").resolve("pending_waves.jsonl");
+        Path evidenceFile = tempDir.resolve("evidence").resolve("bans.jsonl");
+        assertTrue(Files.isRegularFile(pendingFile));
+        assertTrue(Files.readString(evidenceFile).contains("WAVE_PENDING"));
+
+        // Simulate server restart
+        List<AutoBanEngine.BanDecision> afterBans = new ArrayList<>();
+        AutoBanEngine restarted = new AutoBanEngine(waveCfg, tempDir, s -> {}, afterBans::add);
+        assertFalse(restarted.isKnownBanned(cheater), "Pending wave ban must not be treated as already executed");
+        assertEquals(1, restarted.status(t + 30_000L).pendingWaveBans());
+
+        // Rejoining before execution must NOT purge their pending wave ban or allow duplicate latching
+        assertFalse(restarted.onPlayerJoin(cheater, "WaveCheater"));
+        assertEquals(1, restarted.status(t + 35_000L).pendingWaveBans());
+        assertNull(restarted.recordSignal(cheater, "WaveCheater", AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, "extra", 40f, 10f, 50, t + 40_000L));
+
+        // Not due yet
+        assertEquals(0, restarted.pollDueWaveBans(t + 50_000L));
+        // Due -> executes, clears pending file, records EXECUTED, marks knownBannedIds
+        assertEquals(1, restarted.pollDueWaveBans(t + 120_000L));
+        assertEquals(1, afterBans.size());
+        assertTrue(restarted.isKnownBanned(cheater));
+        assertFalse(Files.exists(pendingFile));
+        assertTrue(Files.readString(evidenceFile).contains("EXECUTED"));
+
+        // After execution and unban, rejoin clears cleanly
+        AutoBanEngine restartedAfterBan = new AutoBanEngine(waveCfg, tempDir, s -> {}, afterBans::add);
+        assertTrue(restartedAfterBan.isKnownBanned(cheater));
+        assertTrue(restartedAfterBan.onPlayerJoin(cheater, "WaveCheater"));
+        assertFalse(restartedAfterBan.isKnownBanned(cheater));
+    }
 }

@@ -101,12 +101,13 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
      */
     public void submitWindow(PlayerTelemetryState state, float[] window, float pingMs, float serverMspt) {
         String label = state.getRecordLabel();
+        String sessionId = state.getRecordSessionId();
         UUID id = state.getPlayerId();
         String name = state.getPlayerName();
 
         executor.execute(() -> {
             if (label != null && dataDir != null) {
-                writeRecordedWindow(label, name, pingMs, serverMspt, window);
+                writeRecordedWindow(label, name, id.toString(), sessionId, pingMs, serverMspt, window);
             }
             long start = System.nanoTime();
             float prob;
@@ -139,7 +140,7 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
         });
     }
 
-    private void writeRecordedWindow(String label, String playerName, float pingMs, float serverMspt, float[] window) {
+    private void writeRecordedWindow(String label, String playerName, String playerId, String sessionId, float pingMs, float serverMspt, float[] window) {
         try {
             Path dir = dataDir.resolve("recordings");
             Files.createDirectories(dir);
@@ -147,6 +148,10 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("label", label.equalsIgnoreCase("cheat") ? 1 : 0);
             row.put("player", playerName);
+            row.put("playerId", playerId);
+            if (sessionId != null) {
+                row.put("sessionId", sessionId);
+            }
             row.put("ts", System.currentTimeMillis());
             row.put("pingMs", pingMs);
             row.put("serverMspt", serverMspt);

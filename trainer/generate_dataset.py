@@ -586,10 +586,18 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     return w
 
 
-def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float], list[str]]:
-    xs, ys, profs = [], [], []
+def windows_overlap(prev: np.ndarray, curr: np.ndarray) -> bool:
+    """Detect sliding-window overlap (e.g., stride 1..32 out of 64 ticks) between consecutive windows."""
+    for stride in range(1, 33):
+        if np.allclose(prev[stride:], curr[:-stride], atol=1e-5):
+            return True
+    return False
+
+
+def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float], list[str], list[str], list[int]]:
+    xs, ys, profs, groups, seqs = [], [], [], [], []
     if live_dir is None or not live_dir.exists():
-        return xs, ys, profs
+        return xs, ys, profs, groups, seqs
     for fname, default_label, prof_name in [
         ("legit.jsonl", 0.0, "live_legit"),
         ("cheat.jsonl", 1.0, "live_cheat"),
@@ -598,6 +606,9 @@ def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float
         if not p.is_file():
             continue
         count = 0
+        run_idx_by_key: dict[tuple[str, str], int] = {}
+        last_win_by_key: dict[tuple[str, str], np.ndarray] = {}
+        seq_by_group: dict[str, int] = {}
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -607,12 +618,31 @@ def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float
                 arr = np.asarray(obj["window"], dtype=np.float32)
                 if arr.size != WINDOW_SIZE * NUM_FEATURES:
                     continue
-                xs.append(arr.reshape(WINDOW_SIZE, NUM_FEATURES))
+                win = arr.reshape(WINDOW_SIZE, NUM_FEATURES)
+                prof = str(obj.get("profile", prof_name))
+                player = str(obj.get("player", "unknown"))
+                explicit_session = obj.get("sessionId") or obj.get("session")
+                if explicit_session:
+                    group_id = f"{prof}::{player}::{explicit_session}"
+                else:
+                    # Group contiguous overlapping runs separately so train.py never leaks overlapping windows across splits
+                    key = (prof, player)
+                    prev_win = last_win_by_key.get(key)
+                    if prev_win is None or not windows_overlap(prev_win, win):
+                        run_idx_by_key[key] = run_idx_by_key.get(key, -1) + 1
+                    last_win_by_key[key] = win
+                    group_id = f"{prof}::{player}::run{run_idx_by_key[key]}"
+                seq = seq_by_group.get(group_id, 0)
+                seq_by_group[group_id] = seq + 1
+
+                xs.append(win)
                 ys.append(float(obj.get("label", default_label)))
-                profs.append(obj.get("profile", prof_name))
+                profs.append(prof)
+                groups.append(group_id)
+                seqs.append(seq)
                 count += 1
-        print(f"Loaded {count} live windows from {p}")
-    return xs, ys, profs
+        print(f"Loaded {count} live windows from {p} across {len(seq_by_group)} session/run group(s)")
+    return xs, ys, profs, groups, seqs
 
 
 def main() -> None:
@@ -651,42 +681,53 @@ def main() -> None:
     ys: list[float] = []
     profs: list[str] = []
     is_live: list[bool] = []
+    groups: list[str] = []
+    seqs: list[int] = []
 
     for prof, frac in legit_profiles:
         n = int(round(args.legit_count * frac))
-        for _ in range(n):
+        for i in range(n):
             xs.append(gen_legit_window(prof, rng))
             ys.append(0.0)
             profs.append(prof)
             is_live.append(False)
+            groups.append(f"synth::{prof}::{i}")
+            seqs.append(0)
 
     for prof, frac in cheat_profiles:
         n = int(round(args.cheat_count * frac))
-        for _ in range(n):
+        for i in range(n):
             xs.append(gen_cheat_window(prof, rng))
             ys.append(1.0)
             profs.append(prof)
             is_live.append(False)
+            groups.append(f"synth::{prof}::{i}")
+            seqs.append(0)
 
-    # Include unique live-server windows WITHOUT pre-repeating so train.py can split leak-free
-    # and upsample training-only rows.
-    lxs, lys, lprofs = load_live_jsonl(args.live_dir)
+    # Include unique live-server windows WITHOUT pre-repeating so train.py can perform
+    # session/time-blocked splitting with a purge gap and upsample training-only rows.
+    lxs, lys, lprofs, lgroups, lseqs = load_live_jsonl(args.live_dir)
     if lxs:
         xs.extend(lxs)
         ys.extend(lys)
         profs.extend(lprofs)
         is_live.extend([True] * len(lxs))
+        groups.extend(lgroups)
+        seqs.extend(lseqs)
 
     X = np.stack(xs, axis=0).astype(np.float32)
     y = np.asarray(ys, dtype=np.float32)
     meta = np.asarray(profs)
     live_mask = np.asarray(is_live, dtype=bool)
+    groups_arr = np.asarray(groups)
+    seqs_arr = np.asarray(seqs, dtype=np.int32)
 
     perm = rng.permutation(len(y))
     X, y, meta, live_mask = X[perm], y[perm], meta[perm], live_mask[perm]
+    groups_arr, seqs_arr = groups_arr[perm], seqs_arr[perm]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(args.out, X=X, y=y, meta=meta, is_live=live_mask)
+    np.savez_compressed(args.out, X=X, y=y, meta=meta, is_live=live_mask, groups=groups_arr, seq=seqs_arr)
     print(f"Saved dataset to {args.out}: X={X.shape}, legit={(y==0).sum()}, cheat={(y==1).sum()}, live={live_mask.sum()}")
 
 

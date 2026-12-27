@@ -64,6 +64,7 @@ public final class PlayerTelemetryState {
 
     // Recording label override ("legit" or "cheat", null = disabled)
     private volatile String recordLabel = null;
+    private volatile String recordSessionId = null;
     // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Burst/Charge, TNT, Crystals)
     private int mlVelocitySuppressTicks = 0;
     private int mlAirborneSuppressCapTicks = 0;
@@ -396,7 +397,11 @@ public final class PlayerTelemetryState {
     public void setPlayerName(String name) { this.playerName = name; }
     public WindowScorer getScorer() { return scorer; }
     public String getRecordLabel() { return recordLabel; }
-    public void setRecordLabel(String recordLabel) { this.recordLabel = recordLabel; }
+    public String getRecordSessionId() { return recordSessionId; }
+    public void setRecordLabel(String recordLabel) {
+        this.recordLabel = recordLabel;
+        this.recordSessionId = recordLabel != null ? java.util.UUID.randomUUID().toString() : null;
+    }
     public synchronized int getFilledRows() { return filledRows; }
     public synchronized void grantGraceTicks(int ticks) {
         graceTicksRemaining = Math.max(graceTicksRemaining, ticks);

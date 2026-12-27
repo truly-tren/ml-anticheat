@@ -780,19 +780,37 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         }
         if (skipBait || !antiEsp.enabled || !trap.canSpawn(nowMs)) return;
 
-        // Place behind player INSIDE solid occluding blocks + verify BOTH eye and feet are occluded
-        double backRad = Math.toRadians(sp.getYRot() + 180.0);
-        double tx = sp.getX() - Math.sin(backRad) * 16.0;
-        double ty = sp.getY();
-        double tz = sp.getZ() + Math.cos(backRad) * 16.0;
-        if (isBaitOccluded(sp, level, tx, ty, tz)) {
-            int fakeId = HoneypotEspTrap.allocateEntityId();
+        // Try multiple randomized off-screen locations inside solid occluding blocks
+        for (int attempt = 0; attempt < 6; attempt++) {
+            HoneypotEspTrap.SpawnCandidate cand = HoneypotEspTrap.randomSpawnCandidate(
+                sp.getX(), sp.getY(), sp.getZ(), sp.getYRot()
+            );
+            if (!isBaitOccluded(sp, level, cand.x(), cand.y(), cand.z())) {
+                continue;
+            }
+            int fakeId = HoneypotEspTrap.allocateEntityIdNear(sp.getId(), id -> level.getEntity(id) != null);
             UUID fakeUuid = UUID.randomUUID();
+            net.minecraft.world.entity.EntityType<?> fakeType = pickRandomBaitType();
+            double aimHeight = fakeType == EntityTypes.ENDERMAN ? 1.8 : (fakeType == EntityTypes.SPIDER ? 0.6 : 1.2);
             sp.connection.send(new ClientboundAddEntityPacket(
-                fakeId, fakeUuid, tx, ty, tz, 0f, sp.getYRot(), EntityTypes.ZOMBIE, 0, Vec3.ZERO, sp.getYRot()
+                fakeId, fakeUuid, cand.x(), cand.y(), cand.z(),
+                cand.pitch(), cand.yaw(), fakeType, 0, Vec3.ZERO, cand.yaw()
             ));
-            trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
+            trap.recordSpawnRandomized(fakeId, fakeUuid, cand.x(), cand.y(), cand.z(), nowMs, aimHeight);
+            break;
         }
+    }
+
+    private static net.minecraft.world.entity.EntityType<?> pickRandomBaitType() {
+        return switch (java.util.concurrent.ThreadLocalRandom.current().nextInt(7)) {
+            case 0 -> EntityTypes.ZOMBIE;
+            case 1 -> EntityTypes.SKELETON;
+            case 2 -> EntityTypes.CREEPER;
+            case 3 -> EntityTypes.SPIDER;
+            case 4 -> EntityTypes.ENDERMAN;
+            case 5 -> EntityTypes.HUSK;
+            default -> EntityTypes.ZOMBIE_VILLAGER;
+        };
     }
 
     private static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap) {

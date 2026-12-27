@@ -2,57 +2,124 @@ package com.mlac.core;
 
 import java.util.Locale;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.IntPredicate;
 
 /**
  * Zero-lag Honeypot ESP / KillAura / Wallhack bait entity tracker.
  *
- * Places at most 1 fake client-side entity (synthetic high entity ID, never added to the real world)
- * strictly behind a solid occluding wall 14-22 blocks from the player for ~6 seconds:
+ * Places at most 1 fake client-side entity (never added to the real world) strictly behind
+ * solid occluding blocks 12-24 blocks from the player for ~5-9 seconds:
+ * - Entity ID, mob type, distance, angle, vertical offset, look angles, and timing are randomized
+ *   so cheat clients cannot fingerprint and skip the bait.
  * - Invisible to legitimate players (no Tab-List flash, no real entity, short lifetime).
  * - Attacking the fake entity ID is 100% mathematical KillAura / through-wall ESP proof.
  * - Tracking/staring straight at the hidden entity (<4.5 deg) across separate spawns flags ESP/Tracers.
  */
 public final class HoneypotEspTrap {
-    private static final AtomicInteger NEXT_ENTITY_ID = new AtomicInteger(1_900_000_000);
     public static final long SPAWN_COOLDOWN_MS = 35_000L;
     public static final long LIFETIME_MS = 6_000L;
     public static final float STARE_ANGLE_DEG = 4.5f;
+
+    public record SpawnCandidate(double x, double y, double z, float yaw, float pitch) {}
 
     private boolean active = false;
     private int entityId = -1;
     private UUID entityUuid = null;
     private double bx, by, bz;
+    private double aimHeightOffset = 1.2;
     private long spawnedAtMs = -1_000_000L;
+    private long expiresAtMs = -1_000_000L;
     private long lastSpawnMs = -1_000_000L;
+    private long nextAllowedSpawnMs = -1_000_000L;
 
     private int stareTicks = 0;
     private boolean countedStareThisSpawn = false;
     private int totalStareSpawns = 0;
     private int totalAttackHits = 0;
 
+    /**
+     * Allocate a randomized positive entity ID (no fixed high-ID fingerprint band).
+     */
     public static int allocateEntityId() {
-        int id = NEXT_ENTITY_ID.incrementAndGet();
-        if (id >= 2_000_000_000 || id < 1_900_000_000) {
-            NEXT_ENTITY_ID.set(1_900_000_001);
-            return 1_900_000_001;
+        return ThreadLocalRandom.current().nextInt(10_000, 500_000_000);
+    }
+
+    /**
+     * Allocate a randomized unused entity ID blended near an existing server entity ID
+     * (e.g. the viewer's own entity ID), falling back to a wide random range if nearby IDs are busy.
+     */
+    public static int allocateEntityIdNear(int referenceEntityId, IntPredicate isIdInUse) {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        for (int i = 0; i < 24; i++) {
+            int offset = rng.nextInt(-2048, 4096);
+            if (offset == 0) continue;
+            long raw = (long) referenceEntityId + offset;
+            if (raw < 1 || raw > Integer.MAX_VALUE - 1) continue;
+            int candidate = (int) raw;
+            if (isIdInUse == null || !isIdInUse.test(candidate)) {
+                return candidate;
+            }
         }
-        return id;
+        for (int i = 0; i < 24; i++) {
+            int candidate = rng.nextInt(10_000, 500_000_000);
+            if (isIdInUse == null || !isIdInUse.test(candidate)) {
+                return candidate;
+            }
+        }
+        return allocateEntityId();
+    }
+
+    /**
+     * Generate a randomized off-screen candidate spawn point 12-24 blocks away
+     * (outside the player's forward view cone, with varied angle and vertical offset).
+     */
+    public static SpawnCandidate randomSpawnCandidate(double px, double py, double pz, float playerYaw) {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        double sign = rng.nextBoolean() ? 1.0 : -1.0;
+        double relAngleDeg = sign * rng.nextDouble(95.0, 180.0);
+        double worldRad = Math.toRadians(playerYaw + relAngleDeg);
+        double dist = rng.nextDouble(12.0, 24.0);
+        double tx = px - Math.sin(worldRad) * dist;
+        double tz = pz + Math.cos(worldRad) * dist;
+        double ty = py + rng.nextDouble(-2.0, 3.0);
+        float yaw = rng.nextFloat(-180f, 180f);
+        float pitch = rng.nextFloat(-18f, 18f);
+        return new SpawnCandidate(tx, ty, tz, yaw, pitch);
     }
 
     public synchronized boolean canSpawn(long nowMs) {
-        return !active && (nowMs - lastSpawnMs) >= SPAWN_COOLDOWN_MS;
+        if (active) return false;
+        long threshold = nextAllowedSpawnMs > -1_000_000L ? nextAllowedSpawnMs : (lastSpawnMs + SPAWN_COOLDOWN_MS);
+        return nowMs >= threshold;
     }
 
     public synchronized void recordSpawn(int id, UUID uuid, double x, double y, double z, long nowMs) {
+        recordSpawn(id, uuid, x, y, z, nowMs, LIFETIME_MS, SPAWN_COOLDOWN_MS, 1.2);
+    }
+
+    public synchronized void recordSpawnRandomized(int id, UUID uuid, double x, double y, double z, long nowMs, double aimHeightOffset) {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long lifetimeMs = rng.nextLong(5_000L, 9_500L);
+        long cooldownMs = rng.nextLong(26_000L, 52_000L);
+        recordSpawn(id, uuid, x, y, z, nowMs, lifetimeMs, cooldownMs, aimHeightOffset);
+    }
+
+    public synchronized void recordSpawn(
+        int id, UUID uuid, double x, double y, double z,
+        long nowMs, long lifetimeMs, long cooldownMs, double aimHeightOffset
+    ) {
         this.active = true;
         this.entityId = id;
         this.entityUuid = uuid;
         this.bx = x;
         this.by = y;
         this.bz = z;
+        this.aimHeightOffset = aimHeightOffset;
         this.spawnedAtMs = nowMs;
+        this.expiresAtMs = nowMs + Math.max(1_000L, lifetimeMs);
         this.lastSpawnMs = nowMs;
+        this.nextAllowedSpawnMs = nowMs + Math.max(1_000L, cooldownMs);
         this.stareTicks = 0;
         this.countedStareThisSpawn = false;
     }
@@ -61,7 +128,8 @@ public final class HoneypotEspTrap {
      * Returns entityId to despawn if expired, or -1 if still active / none.
      */
     public synchronized int pollExpired(long nowMs) {
-        if (active && (nowMs - spawnedAtMs) >= LIFETIME_MS) {
+        long exp = expiresAtMs > -1_000_000L ? expiresAtMs : (spawnedAtMs + LIFETIME_MS);
+        if (active && nowMs >= exp) {
             int id = entityId;
             clearActive();
             return id;
@@ -122,7 +190,7 @@ public final class HoneypotEspTrap {
      */
     public synchronized String onTickAim(double eyeX, double eyeY, double eyeZ, float yaw, float pitch) {
         if (!active || countedStareThisSpawn) return null;
-        float ang = TargetMath.angleDeltaDegrees(eyeX, eyeY, eyeZ, yaw, pitch, bx, by + 1.2, bz);
+        float ang = TargetMath.angleDeltaDegrees(eyeX, eyeY, eyeZ, yaw, pitch, bx, by + aimHeightOffset, bz);
         if (ang <= STARE_ANGLE_DEG) {
             stareTicks++;
             if (stareTicks >= 5) {
