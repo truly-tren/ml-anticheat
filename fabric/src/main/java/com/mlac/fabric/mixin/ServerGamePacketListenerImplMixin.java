@@ -67,13 +67,17 @@ public abstract class ServerGamePacketListenerImplMixin {
         if (engine == null) return;
         PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
         st.getAttributeSwapDetector().onAttack(System.nanoTime(), player.connection.latency(), player.level().getServer().getCurrentSmoothedTickTime());
-        String espHit = st.getHoneypotEspTrap().onAttack(packet.entityId());
-        if (espHit != null) {
+        com.mlac.core.HoneypotEspTrap trap = st.getHoneypotEspTrap();
+        if (trap.matchesActive(packet.entityId())) {
             player.connection.send(new ClientboundRemoveEntitiesPacket(packet.entityId()));
-            float ping = player.connection.latency();
-            float mspt = player.level().getServer().getCurrentSmoothedTickTime();
-            MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), espHit, ping, mspt);
-            MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
+            boolean occluded = MlAntiCheatFabric.isBaitOccluded(player, player.level(), trap);
+            String espHit = trap.onAttack(packet.entityId(), occluded);
+            if (espHit != null) {
+                float ping = player.connection.latency();
+                float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+                MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), espHit, ping, mspt);
+                MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
+            }
             return;
         }
         Entity target = player.level().getEntity(packet.entityId());
@@ -165,9 +169,9 @@ public abstract class ServerGamePacketListenerImplMixin {
             long stabNowMs = System.currentTimeMillis();
             if (mlac$hasLungeSpear(player) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                 st.markLungeSpearHeld(stabNowMs);
-                st.onVelocityLaunch(32, 70);
+                st.onVelocityLaunch(36, 70, 120);
                 if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 2_500L, stabNowMs);
+                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 3_500L, stabNowMs);
                 }
             }
         }

@@ -94,4 +94,57 @@ class CoreUnitTest {
         }
         assertFalse(st.isMlSuppressed());
     }
+
+    @Test
+    void airborneLaunchKeepsMlSuppressedUntilLandingPlusFullWindow() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "WindBurster", cfg);
+        st.onTeleportOrReset(0, 64, 0, 0, 0, 0);
+
+        for (int t = 1; t <= 64; t++) {
+            st.onMovePacket(t * 0.2, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            st.flushTick(t * 0.2, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 4f, 4f, 10);
+        }
+
+        // Launch starts on ground (2 ticks before liftoff), then stays airborne for 95 ticks (Wind Burst III)
+        st.onVelocityLaunch(36, 70, 140);
+        for (int t = 65; t <= 66; t++) {
+            st.setServerImpulseActive(false, true);
+            st.onMovePacket(t * 0.5, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            assertFalse(st.flushTick(t * 0.5, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 4f, 4f, 10));
+        }
+
+        for (int t = 67; t <= 161; t++) {
+            boolean impulse = t < 110;
+            st.setServerImpulseActive(impulse, false);
+            st.onMovePacket(t * 0.8, 72, 0, true, 0, 0, true, false, false, t * 50_000_000L);
+            assertFalse(
+                st.flushTick(t * 0.8, 72, 0, 0, 0, false, false, false, false, false, false, false, 1.0f, 0f, 4f, 4f, 10),
+                "ML must stay suppressed during extended Wind Burst airtime at tick " + t
+            );
+        }
+
+        // After landing (last airborne tick was 161, which already ticked suppress down to 69),
+        // wait the remaining 69 clean ticks (exceeds WINDOW_SIZE=64) before ML resumes evaluating
+        for (int t = 162; t <= 230; t++) {
+            st.setServerImpulseActive(false, true);
+            st.onMovePacket(t * 0.2, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            assertFalse(
+                st.flushTick(t * 0.2, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 4f, 4f, 10),
+                "ML must wait full post-landing window at tick " + t
+            );
+        }
+        assertFalse(st.isMlSuppressed());
+
+        // Normal post-landing ticks resume evaluation cleanly
+        boolean resumed = false;
+        for (int t = 231; t <= 245; t++) {
+            st.setServerImpulseActive(false, true);
+            st.onMovePacket(t * 0.2, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            if (st.flushTick(t * 0.2, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 4f, 4f, 10)) {
+                resumed = true;
+            }
+        }
+        assertTrue(resumed, "ML should resume evaluation cleanly after launch clears window");
+    }
 }

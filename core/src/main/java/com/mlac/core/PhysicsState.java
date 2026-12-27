@@ -13,8 +13,11 @@ public final class PhysicsState {
 
     // Grace timers (join, teleport, respawn, knockback, elytra landing, water exit)
     private int graceTicks = 0;
-    private int knockbackGraceTicks = 0;
+    private volatile int knockbackGraceTicks = 0;
+    private volatile int launchGraceCapTicks = 0;
+    private volatile boolean leftGroundAfterLaunch = false;
     private int exemptTailTicks = 0;
+    private volatile double lastDy = 0.0;
 
     // NoFall state
     private double trackedFallDist = 0.0;
@@ -53,6 +56,10 @@ public final class PhysicsState {
         this.hasSafePos = true;
         this.initialized = true;
         this.graceTicks = Math.max(this.graceTicks, grace);
+        this.knockbackGraceTicks = 0;
+        this.launchGraceCapTicks = 0;
+        this.leftGroundAfterLaunch = false;
+        this.lastDy = 0.0;
         this.trackedFallDist = 0.0;
         this.noFallSpoofTicks = 0;
         this.airTicks = 0;
@@ -79,6 +86,48 @@ public final class PhysicsState {
         this.ascendStreak = 0;
         this.speedStreak = 0;
         this.noFallSpoofTicks = 0;
+    }
+
+    /**
+     * Grant velocity grace that stays alive while the player remains airborne from a real
+     * server-verified launch (Wind Burst, Wind Charge, Spear Lunge, TNT, End Crystals, Mace).
+     * Capped by {@code maxAirCapTicks} so a launch can never be abused indefinitely.
+     */
+    public void grantVelocityGrace(int ticks, int maxAirCapTicks) {
+        grantVelocityGrace(ticks);
+        if (maxAirCapTicks > this.launchGraceCapTicks) {
+            this.launchGraceCapTicks = maxAirCapTicks;
+        }
+        this.leftGroundAfterLaunch = false;
+    }
+
+    /**
+     * Keeps velocity grace active for the true airtime of a server-verified impulse launch
+     * (e.g. Wind Burst II/III or Spear Lunge + Mace dive) and clears promptly after landing.
+     */
+    public void extendLaunchGraceWhileAirborne(boolean serverGround, boolean serverImpulseActive) {
+        if (serverImpulseActive) {
+            this.knockbackGraceTicks = Math.max(this.knockbackGraceTicks, 24);
+            if (this.launchGraceCapTicks < 120) {
+                this.launchGraceCapTicks = 120;
+            }
+            this.hoverStreak = 0;
+            this.ascendStreak = 0;
+            this.speedStreak = 0;
+            this.noFallSpoofTicks = 0;
+        }
+        if (!serverGround) {
+            if (this.launchGraceCapTicks > 0) {
+                this.leftGroundAfterLaunch = true;
+                this.launchGraceCapTicks--;
+                this.knockbackGraceTicks = Math.max(this.knockbackGraceTicks, 12);
+            }
+        } else if (this.leftGroundAfterLaunch) {
+            this.launchGraceCapTicks = 0;
+            this.leftGroundAfterLaunch = false;
+        } else if (this.launchGraceCapTicks > 0) {
+            this.launchGraceCapTicks = Math.max(0, this.launchGraceCapTicks - 4);
+        }
     }
 
     public void recordMovePacketTime(long nowMs) {
@@ -121,6 +170,7 @@ public final class PhysicsState {
         double dz = z - lastZ;
         double horizSpeed = Math.hypot(dx, dz);
         updateLastPos(x, y, z);
+        this.lastDy = dy;
 
         if (hurtActive) {
             knockbackGraceTicks = 18;
@@ -293,15 +343,21 @@ public final class PhysicsState {
     /**
      * Checks combat reach relative to the player's true allowed base reach
      * (vanilla default 3.0, or higher for MC 26.4.1 spears via DataComponents.ATTACK_RANGE
-     * and Attributes.ENTITY_INTERACTION_RANGE). Adds a small margin during active velocity launches
-     * (Spear Lunge / Wind Charge / TNT / Crystals) so 1-tick relative motion never false-flags.
+     * and Attributes.ENTITY_INTERACTION_RANGE). Adds bounded tolerance during active velocity
+     * launches (Spear Lunge / Wind Burst / Wind Charge / TNT / Crystals) and steep Mace dives
+     * so 1-tick relative motion never false-flags.
      */
     public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, long nowMs, float allowedBaseReach) {
         if (!cfg.enabled || !cfg.reachEnabled) return null;
         float baseLimit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
         float extra = Math.max(0f, allowedBaseReach - 3.0f);
-        float launchMargin = knockbackGraceTicks > 0 ? 0.65f : 0f;
-        float limit = baseLimit + extra + launchMargin;
+        boolean launchActive = knockbackGraceTicks > 0 || launchGraceCapTicks > 0;
+        float launchMargin = launchActive ? 0.85f : 0f;
+        float fallMargin = lastDy < -0.60 ? (float) Math.min(0.65, (-lastDy - 0.60) * 0.40) : 0f;
+        float motionMargin = launchActive
+            ? Math.min(1.15f, launchMargin + fallMargin * 0.5f)
+            : fallMargin;
+        float limit = baseLimit + extra + motionMargin;
         if (eyeToBoxDist > limit && (nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
             lastReachAlertMs = nowMs;
             return "REACH (" + round2(eyeToBoxDist) + "b > " + round2(limit) + "b)";

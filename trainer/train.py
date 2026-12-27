@@ -139,9 +139,17 @@ def main() -> None:
     if live_train_mask.any():
         live_count = int(live_train_mask.sum())
         repeat = 7 if live_count < 400 else 1  # +1 original = 8x / 2x train-only weight
-        X_train = np.concatenate([X_train] + [X_train[live_train_mask]] * repeat, axis=0)
+        aug_copies = []
+        for _ in range(repeat):
+            xc = X_train[live_train_mask].copy()
+            # Prevent memorizing a low-ping / low-MSPT shortcut from localhost test recordings
+            n_live = len(xc)
+            xc[:, :, 30] = np.clip(rng.uniform(0.0, 180.0, size=(n_live, 1)) + rng.normal(0.0, 2.0, size=(n_live, WINDOW_SIZE)), 0.0, 1000.0)
+            xc[:, :, 31] = np.clip(rng.uniform(0.5, 36.0, size=(n_live, 1)) + rng.normal(0.0, 1.0, size=(n_live, WINDOW_SIZE)), 0.2, 200.0)
+            aug_copies.append(xc)
+        X_train = np.concatenate([X_train] + aug_copies, axis=0)
         y_train = np.concatenate([y_train] + [y_train[live_train_mask]] * repeat, axis=0)
-        print(f"Leak-free split: upsampled {live_count} train-only live windows x{repeat + 1}")
+        print(f"Leak-free split: upsampled {live_count} train-only live windows x{repeat + 1} (with ping/mspt decorrelation)")
 
     X_val, y_val = X[val_idx], y[val_idx]
     X_test, y_test, meta_test = X[test_idx], y[test_idx], meta[test_idx]

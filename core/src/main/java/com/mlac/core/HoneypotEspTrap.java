@@ -84,11 +84,38 @@ public final class HoneypotEspTrap {
      * is an instant high-confidence ESP/KillAura catch.
      */
     public synchronized String onAttack(int attackedEntityId) {
+        return onAttack(attackedEntityId, true);
+    }
+
+    /**
+     * Check an incoming attack entityId with live line-of-sight verification.
+     * If the bait is no longer strictly occluded by solid blocks (e.g. after fast Wind Burst,
+     * Lunge, or Elytra movement), clear it silently without alerting or adding ban evidence.
+     */
+    public synchronized String onAttack(int attackedEntityId, boolean occludedBySolidBlock) {
         if (!active || attackedEntityId != entityId) return null;
-        totalAttackHits++;
         clearActive();
+        if (!occludedBySolidBlock) {
+            return null;
+        }
+        totalAttackHits++;
         return String.format(Locale.ROOT, "HONEYPOT:ESP (attacked hidden bait entity, hits=%d)", totalAttackHits);
     }
+
+    public synchronized boolean matchesActive(int id) {
+        return active && entityId == id;
+    }
+
+    public synchronized double distanceSq(double x, double y, double z) {
+        double dx = bx - x;
+        double dy = by - y;
+        double dz = bz - z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    public synchronized double getX() { return bx; }
+    public synchronized double getY() { return by; }
+    public synchronized double getZ() { return bz; }
 
     /**
      * Check whether the player is tracking/aiming straight at the hidden bait entity through a wall.

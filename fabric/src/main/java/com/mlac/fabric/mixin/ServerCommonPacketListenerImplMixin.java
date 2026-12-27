@@ -5,6 +5,7 @@ import com.mlac.core.PlayerTelemetryState;
 import com.mlac.fabric.MlAntiCheatFabric;
 import io.netty.channel.ChannelFutureListener;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.server.level.ServerPlayer;
@@ -30,13 +31,28 @@ public abstract class ServerCommonPacketListenerImplMixin {
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
 
-        if (packet instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
+        if (packet instanceof ClientboundAddEntityMotionPacket addMot && addMot.id() == sp.getId()) {
+            // MC 26.4.1 ServerExplosion impulse (Wind Burst, Wind Charge, TNT, Crystals, Anchors)
             PlayerTelemetryState st = engine.get(sp.getUUID());
             if (st != null) {
-                st.onVelocityLaunch(28, 70);
+                st.onVelocityLaunch(36, 70, 140);
             }
             if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 2_000L, System.currentTimeMillis());
+                MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
+            }
+        } else if (packet instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
+            PlayerTelemetryState st = engine.get(sp.getUUID());
+            Vec3 m = mot.movement();
+            if (m.lengthSqr() >= 0.42 || m.y >= 0.42) {
+                if (st != null) {
+                    st.onVelocityLaunch(32, 70, 120);
+                }
+                if (MlAntiCheatFabric.getAutoBanEngine() != null) {
+                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_000L, System.currentTimeMillis());
+                }
+            } else if (st != null) {
+                // Normal melee knockback / Mace bounce reset: physics grace only (keep ML active)
+                st.getPhysics().grantVelocityGrace(18);
             }
         } else if (packet instanceof ClientboundExplodePacket exp) {
             Vec3 c = exp.center();
@@ -44,10 +60,10 @@ public abstract class ServerCommonPacketListenerImplMixin {
             if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
                 PlayerTelemetryState st = engine.get(sp.getUUID());
                 if (st != null) {
-                    st.onVelocityLaunch(30, 70);
+                    st.onVelocityLaunch(36, 70, 140);
                 }
                 if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 2_500L, System.currentTimeMillis());
+                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
                 }
             }
         }

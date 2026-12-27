@@ -34,6 +34,9 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
@@ -48,6 +51,9 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
@@ -75,6 +81,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
     private static int ANTI_ESP_TICK_COUNTER = 0;
     private static MinecraftServer SERVER;
     private static final Set<UUID> ALERT_SUBSCRIBERS = ConcurrentHashMap.newKeySet();
+    private static final Set<UUID> EXEMPT_GAMEMODE_PLAYERS = ConcurrentHashMap.newKeySet();
 
     public static AsyncAntiCheatEngine getEngine() {
         return ENGINE;
@@ -146,6 +153,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             UUID id = handler.player.getUUID();
             ALERT_SUBSCRIBERS.remove(id);
+            EXEMPT_GAMEMODE_PLAYERS.remove(id);
             if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
             if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.removePlayer(id);
             ENGINE.remove(id);
@@ -299,10 +307,17 @@ public final class MlAntiCheatFabric implements ModInitializer {
 
         for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
             GameType gt = sp.gameMode.getGameModeForPlayer();
+            UUID spId = sp.getUUID();
             if (gt == GameType.CREATIVE || gt == GameType.SPECTATOR) {
+                EXEMPT_GAMEMODE_PLAYERS.add(spId);
                 continue;
             }
-            PlayerTelemetryState st = ENGINE.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
+            PlayerTelemetryState st = ENGINE.getOrCreate(spId, sp.getGameProfile().name());
+            if (EXEMPT_GAMEMODE_PLAYERS.remove(spId)) {
+                st.onTeleportOrReset(sp.getX(), sp.getY(), sp.getZ(), sp.getYRot(), sp.getXRot(), 30);
+                if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(spId, 3_000L, tickNowMs);
+                continue;
+            }
 
             int speedAmp = ampOf(sp.getEffect(MobEffects.SPEED));
             int slowAmp = ampOf(sp.getEffect(MobEffects.SLOWNESS));
@@ -326,6 +341,10 @@ public final class MlAntiCheatFabric implements ModInitializer {
             float jumpMod = jumpAmp >= 0 ? (jumpAmp + 1f) : 0f;
             float pingMs = sp.connection.latency();
 
+            if (hasLungeSpear(sp)) {
+                st.markLungeSpearHeld(tickNowMs);
+            }
+
             if (inSpecialBlock || onBounceOrSticky) {
                 st.getPhysics().grantGrace(18);
                 if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(sp.getUUID(), 1_500L, System.currentTimeMillis());
@@ -337,6 +356,13 @@ public final class MlAntiCheatFabric implements ModInitializer {
             boolean serverGround = !level.noCollision(sp, groundProbe);
             boolean clientGround = st.getLastClientOnGround();
             long nowMs = System.currentTimeMillis();
+
+            // MC 26.4.1 authoritative impulse state (Wind Burst, Wind Charge, Spear Lunge, Mace smash)
+            boolean serverImpulse = sp.isIgnoringFallDamageFromCurrentImpulse() || sp.isInPostImpulseGraceTime();
+            st.setServerImpulseActive(serverImpulse, serverGround);
+            if (serverImpulse && AUTO_BAN_ENGINE != null) {
+                AUTO_BAN_ENGINE.grantPlayerGrace(sp.getUUID(), 2_000L, nowMs);
+            }
             PhysicsState.CheckAction act = st.getPhysics().tick(
                 PHYSICS_CONFIG,
                 sp.getX(), sp.getY(), sp.getZ(),
@@ -372,8 +398,9 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.BARITONE, baritoneAlert, pingMs, mspt);
             }
 
-            // Zero-lag Honeypot ESP / KillAura bait entity (strictly behind solid walls)
-            tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt);
+            // Zero-lag Honeypot ESP / KillAura bait entity (strictly buried & occluded behind solid blocks)
+            boolean skipEspBait = isGliding || isVehicle || serverImpulse || st.isMlSuppressed();
+            tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt, skipEspBait);
 
             boolean ready = st.flushTick(
                 sp.getX(), sp.getY(), sp.getZ(),
@@ -471,12 +498,19 @@ public final class MlAntiCheatFabric implements ModInitializer {
         }
     }
 
-    private static void tickHoneypotEsp(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap, long nowMs, float pingMs, float mspt) {
+    private static void tickHoneypotEsp(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap, long nowMs, float pingMs, float mspt, boolean skipBait) {
         int expiredId = trap.pollExpired(nowMs);
         if (expiredId >= 0) {
             sp.connection.send(new ClientboundRemoveEntitiesPacket(expiredId));
         }
         if (trap.isActive()) {
+            if (skipBait || trap.distanceSq(sp.getX(), sp.getY(), sp.getZ()) < 64.0 || !isBaitOccluded(sp, level, trap)) {
+                int removedId = trap.forceClear();
+                if (removedId >= 0) {
+                    sp.connection.send(new ClientboundRemoveEntitiesPacket(removedId));
+                }
+                return;
+            }
             Vec3 eye = sp.getEyePosition();
             String alert = trap.onTickAim(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot());
             if (alert != null) {
@@ -485,15 +519,13 @@ public final class MlAntiCheatFabric implements ModInitializer {
             }
             return;
         }
-        if (ANTI_ESP == null || !ANTI_ESP.enabled || !trap.canSpawn(nowMs)) return;
+        if (skipBait || ANTI_ESP == null || !ANTI_ESP.enabled || !trap.canSpawn(nowMs)) return;
 
         double backRad = Math.toRadians(sp.getYRot() + 180.0);
         double tx = sp.getX() - Math.sin(backRad) * 16.0;
         double ty = sp.getY();
         double tz = sp.getZ() + Math.cos(backRad) * 16.0;
-        Vec3 vEye = sp.getEyePosition();
-        Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
-        if (level.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK) {
+        if (isBaitOccluded(sp, level, tx, ty, tz)) {
             int fakeId = HoneypotEspTrap.allocateEntityId();
             UUID fakeUuid = UUID.randomUUID();
             sp.connection.send(new ClientboundAddEntityPacket(
@@ -501,6 +533,23 @@ public final class MlAntiCheatFabric implements ModInitializer {
             ));
             trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
         }
+    }
+
+    public static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap) {
+        return isBaitOccluded(sp, level, trap.getX(), trap.getY(), trap.getZ());
+    }
+
+    private static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, double tx, double ty, double tz) {
+        BlockPos feetPos = BlockPos.containing(tx, ty + 0.2, tz);
+        BlockPos headPos = BlockPos.containing(tx, ty + 1.5, tz);
+        if (!level.getBlockState(feetPos).canOcclude() || !level.getBlockState(headPos).canOcclude()) {
+            return false;
+        }
+        Vec3 vEye = sp.getEyePosition();
+        Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
+        Vec3 tFeet = new Vec3(tx, ty + 0.3, tz);
+        return level.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK
+            && level.clip(new ClipContext(vEye, tFeet, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK;
     }
 
     private static boolean clearAllPlayerData(UUID id) {
@@ -518,6 +567,22 @@ public final class MlAntiCheatFabric implements ModInitializer {
         if (online != null) return online.getUUID();
         var cached = srv.services().nameToIdCache().get(raw);
         return cached.map(NameAndId::id).orElse(null);
+    }
+
+    private static boolean hasLungeSpear(ServerPlayer sp) {
+        ServerLevel level = sp.level();
+        return isLungeSpear(sp.getMainHandItem(), level) || isLungeSpear(sp.getOffhandItem(), level);
+    }
+
+    private static boolean isLungeSpear(ItemStack stack, ServerLevel level) {
+        if (stack == null || stack.isEmpty() || !stack.has(DataComponents.PIERCING_WEAPON)) {
+            return false;
+        }
+        var lunge = level.registryAccess()
+            .lookupOrThrow(Registries.ENCHANTMENT)
+            .get(Enchantments.LUNGE)
+            .orElse(null);
+        return lunge != null && EnchantmentHelper.getItemEnchantmentLevel(lunge, stack) > 0;
     }
 
     private static int ampOf(MobEffectInstance inst) {

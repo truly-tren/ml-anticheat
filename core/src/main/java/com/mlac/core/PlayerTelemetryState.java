@@ -64,8 +64,10 @@ public final class PlayerTelemetryState {
 
     // Recording label override ("legit" or "cheat", null = disabled)
     private volatile String recordLabel = null;
-    // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Charge, TNT, Crystals)
+    // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Burst/Charge, TNT, Crystals)
     private int mlVelocitySuppressTicks = 0;
+    private int mlAirborneSuppressCapTicks = 0;
+    private boolean leftGroundDuringLaunch = false;
     private long lastLungeSpearMs = -1_000_000L;
 
     // Scorer, deterministic physics, and specialist trackers (v1.5)
@@ -190,6 +192,9 @@ public final class PlayerTelemetryState {
         packetIntervalSamples = 0;
         lastMovePacketNs = 0L;
         graceTicksRemaining = Math.max(graceTicksRemaining, graceTicks);
+        mlVelocitySuppressTicks = 0;
+        mlAirborneSuppressCapTicks = 0;
+        leftGroundDuringLaunch = false;
         initialized = true;
         gcdTracker.reset();
         scorer.reset();
@@ -389,13 +394,53 @@ public final class PlayerTelemetryState {
     }
 
     /**
-     * Marks a real velocity launch (Spear Lunge, Wind Charge, TNT, End Crystal, Knockback).
+     * Marks a real velocity launch (Spear Lunge, Wind Burst, Wind Charge, TNT, End Crystal, Knockback).
      * Grants physics grace and suppresses ML window evaluation until the launch clears the 64-tick window.
      */
     public synchronized void onVelocityLaunch(int physicsGraceTicks, int mlSuppressTicks) {
-        physics.grantVelocityGrace(physicsGraceTicks);
+        onVelocityLaunch(physicsGraceTicks, mlSuppressTicks, 0);
+    }
+
+    /**
+     * Marks a major velocity launch with an optional capped airborne extension so long Wind Burst II/III
+     * or Spear Lunge arcs keep both physics grace and ML suppression alive until landing + 1 full window.
+     */
+    public synchronized void onVelocityLaunch(int physicsGraceTicks, int mlSuppressTicks, int maxAirGraceTicks) {
+        if (maxAirGraceTicks > 0) {
+            physics.grantVelocityGrace(physicsGraceTicks, maxAirGraceTicks);
+            mlAirborneSuppressCapTicks = Math.max(mlAirborneSuppressCapTicks, maxAirGraceTicks);
+            leftGroundDuringLaunch = false;
+        } else {
+            physics.grantVelocityGrace(physicsGraceTicks);
+        }
         mlVelocitySuppressTicks = Math.max(mlVelocitySuppressTicks, mlSuppressTicks);
         ticksSinceEval = 0;
+    }
+
+    /**
+     * Feeds MC 26.4.1's authoritative impulse state ({@code isIgnoringFallDamageFromCurrentImpulse()}
+     * / {@code isInPostImpulseGraceTime()}) and real server ground collision each tick so Wind Burst,
+     * Wind Charge, Spear Lunge, and Mace smash combos never expire grace mid-air.
+     */
+    public synchronized void setServerImpulseActive(boolean active, boolean serverGround) {
+        if (active) {
+            mlVelocitySuppressTicks = Math.max(mlVelocitySuppressTicks, 70);
+            mlAirborneSuppressCapTicks = Math.max(mlAirborneSuppressCapTicks, 120);
+            ticksSinceEval = 0;
+        }
+        if (!serverGround) {
+            if (mlAirborneSuppressCapTicks > 0) {
+                leftGroundDuringLaunch = true;
+                mlAirborneSuppressCapTicks--;
+                mlVelocitySuppressTicks = Math.max(mlVelocitySuppressTicks, 70);
+            }
+        } else if (leftGroundDuringLaunch) {
+            mlAirborneSuppressCapTicks = 0;
+            leftGroundDuringLaunch = false;
+        } else if (mlAirborneSuppressCapTicks > 0) {
+            mlAirborneSuppressCapTicks = Math.max(0, mlAirborneSuppressCapTicks - 4);
+        }
+        physics.extendLaunchGraceWhileAirborne(serverGround, active);
     }
 
     public synchronized void markLungeSpearHeld(long nowMs) {

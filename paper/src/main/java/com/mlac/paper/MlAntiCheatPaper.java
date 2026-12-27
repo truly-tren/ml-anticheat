@@ -36,6 +36,7 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
+import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
@@ -339,7 +340,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             @Override
             public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
                 try {
-                    if (msg instanceof ClientboundSetEntityMotionPacket || msg instanceof ClientboundExplodePacket) {
+                    if (msg instanceof ClientboundSetEntityMotionPacket
+                        || msg instanceof ClientboundAddEntityMotionPacket
+                        || msg instanceof ClientboundExplodePacket) {
                         PacketListener listener = null;
                         if (ctx.pipeline().get("packet_handler") instanceof Connection conn) {
                             listener = conn.getPacketListener();
@@ -348,15 +351,25 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             ServerPlayer sp = game.player;
                             PlayerTelemetryState st = engine.get(sp.getUUID());
                             if (st != null) {
-                                if (msg instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
-                                    st.onVelocityLaunch(28, 70);
-                                    if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_000L, System.currentTimeMillis());
+                                if (msg instanceof ClientboundAddEntityMotionPacket addMot && addMot.id() == sp.getId()) {
+                                    // MC 26.4.1 ServerExplosion impulse (Wind Burst, Wind Charge, TNT, Crystals, Anchors)
+                                    st.onVelocityLaunch(36, 70, 140);
+                                    if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
+                                } else if (msg instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
+                                    Vec3 m = mot.movement();
+                                    if (m.lengthSqr() >= 0.42 || m.y >= 0.42) {
+                                        st.onVelocityLaunch(32, 70, 120);
+                                        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_000L, System.currentTimeMillis());
+                                    } else {
+                                        // Normal melee knockback / Mace bounce reset: physics grace only (keep ML active)
+                                        st.getPhysics().grantVelocityGrace(18);
+                                    }
                                 } else if (msg instanceof ClientboundExplodePacket exp) {
                                     Vec3 c = exp.center();
                                     double r = exp.radius() * 2.0 + 8.0;
                                     if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
-                                        st.onVelocityLaunch(30, 70);
-                                        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_500L, System.currentTimeMillis());
+                                        st.onVelocityLaunch(36, 70, 140);
+                                        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
                                     }
                                 }
                             }
@@ -407,13 +420,17 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             int entityId = atk.entityId();
             st.getAttributeSwapDetector().onAttack(nowNs, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
             sp.level().getServer().execute(() -> {
-                String espHit = st.getHoneypotEspTrap().onAttack(entityId);
-                if (espHit != null) {
+                HoneypotEspTrap trap = st.getHoneypotEspTrap();
+                if (trap.matchesActive(entityId)) {
                     sp.connection.send(new ClientboundRemoveEntitiesPacket(entityId));
-                    float ping = sp.connection.latency();
-                    float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
-                    emitPhysicsAlert(sp.getGameProfile().name(), espHit, ping, mspt);
-                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
+                    boolean occluded = isBaitOccluded(sp, sp.level(), trap);
+                    String espHit = trap.onAttack(entityId, occluded);
+                    if (espHit != null) {
+                        float ping = sp.connection.latency();
+                        float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                        emitPhysicsAlert(sp.getGameProfile().name(), espHit, ping, mspt);
+                        recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
+                    }
                     return;
                 }
                 Entity target = sp.level().getEntity(entityId);
@@ -504,9 +521,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 sp.level().getServer().execute(() -> {
                     if (hasLungeSpear(sp) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                         st.markLungeSpearHeld(stabNowMs);
-                        st.onVelocityLaunch(32, 70);
+                        st.onVelocityLaunch(36, 70, 120);
                         if (autoBanEngine != null) {
-                            autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_500L, stabNowMs);
+                            autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, stabNowMs);
                         }
                     }
                 });
@@ -569,6 +586,13 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             boolean serverGround = !level.noCollision(sp, groundProbe);
             boolean clientGround = st.getLastClientOnGround();
             long nowMs = System.currentTimeMillis();
+
+            // MC 26.4.1 authoritative impulse state (Wind Burst, Wind Charge, Spear Lunge, Mace smash)
+            boolean serverImpulse = sp.isIgnoringFallDamageFromCurrentImpulse() || sp.isInPostImpulseGraceTime();
+            st.setServerImpulseActive(serverImpulse, serverGround);
+            if (serverImpulse && autoBanEngine != null) {
+                autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_000L, nowMs);
+            }
             PhysicsState.CheckAction act = st.getPhysics().tick(
                 physicsConfig,
                 sp.getX(), sp.getY(), sp.getZ(),
@@ -604,8 +628,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.BARITONE, baritoneAlert, pingMs, mspt);
             }
 
-            // Zero-lag Honeypot ESP / KillAura bait entity (strictly behind solid walls)
-            tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt);
+            // Zero-lag Honeypot ESP / KillAura bait entity (strictly buried & occluded behind solid blocks)
+            boolean skipEspBait = isGliding || isVehicle || serverImpulse || st.isMlSuppressed();
+            tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt, skipEspBait);
 
             boolean ready = st.flushTick(
                 sp.getX(), sp.getY(), sp.getZ(),
@@ -706,12 +731,20 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         }
     }
 
-    private void tickHoneypotEsp(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap, long nowMs, float pingMs, float mspt) {
+    private void tickHoneypotEsp(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap, long nowMs, float pingMs, float mspt, boolean skipBait) {
         int expiredId = trap.pollExpired(nowMs);
         if (expiredId >= 0) {
             sp.connection.send(new ClientboundRemoveEntitiesPacket(expiredId));
         }
         if (trap.isActive()) {
+            // Immediately despawn if player moved close, launched, or gained line of sight
+            if (skipBait || trap.distanceSq(sp.getX(), sp.getY(), sp.getZ()) < 64.0 || !isBaitOccluded(sp, level, trap)) {
+                int removedId = trap.forceClear();
+                if (removedId >= 0) {
+                    sp.connection.send(new ClientboundRemoveEntitiesPacket(removedId));
+                }
+                return;
+            }
             Vec3 eye = sp.getEyePosition();
             String alert = trap.onTickAim(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot());
             if (alert != null) {
@@ -720,16 +753,14 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             }
             return;
         }
-        if (!antiEsp.enabled || !trap.canSpawn(nowMs)) return;
+        if (skipBait || !antiEsp.enabled || !trap.canSpawn(nowMs)) return;
 
-        // Place behind player + verify occluded by a solid block (zero visual impact for legit players)
+        // Place behind player INSIDE solid occluding blocks + verify BOTH eye and feet are occluded
         double backRad = Math.toRadians(sp.getYRot() + 180.0);
         double tx = sp.getX() - Math.sin(backRad) * 16.0;
         double ty = sp.getY();
         double tz = sp.getZ() + Math.cos(backRad) * 16.0;
-        Vec3 vEye = sp.getEyePosition();
-        Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
-        if (level.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK) {
+        if (isBaitOccluded(sp, level, tx, ty, tz)) {
             int fakeId = HoneypotEspTrap.allocateEntityId();
             UUID fakeUuid = UUID.randomUUID();
             sp.connection.send(new ClientboundAddEntityPacket(
@@ -737,6 +768,23 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             ));
             trap.recordSpawn(fakeId, fakeUuid, tx, ty, tz, nowMs);
         }
+    }
+
+    private static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap) {
+        return isBaitOccluded(sp, level, trap.getX(), trap.getY(), trap.getZ());
+    }
+
+    private static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, double tx, double ty, double tz) {
+        BlockPos feetPos = BlockPos.containing(tx, ty + 0.2, tz);
+        BlockPos headPos = BlockPos.containing(tx, ty + 1.5, tz);
+        if (!level.getBlockState(feetPos).canOcclude() || !level.getBlockState(headPos).canOcclude()) {
+            return false;
+        }
+        Vec3 vEye = sp.getEyePosition();
+        Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
+        Vec3 tFeet = new Vec3(tx, ty + 0.3, tz);
+        return level.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK
+            && level.clip(new ClipContext(vEye, tFeet, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, sp)).getType() == HitResult.Type.BLOCK;
     }
 
     private static float allowedBaseReach(ServerPlayer sp) {

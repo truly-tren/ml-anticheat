@@ -132,4 +132,48 @@ class PhysicsUnitTest {
         assertNull(ps.checkReach(cfg, 4.12f, 2f, 12_000L, 3.0f));
         assertNotNull(ps.checkReach(cfg, 5.10f, 2f, 13_000L, 3.0f));
     }
+
+    @Test
+    void windBurstAirborneLaunchAndSteepMaceDivePreventReachAndFlyFalseFlags() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+        ps.reset(0, 64, 0, 0);
+        ps.grantVelocityGrace(36, 140);
+
+        double y = 64.0;
+        long t = 1_000L;
+
+        // 2 ticks on ground before liftoff must NOT clear launch grace
+        for (int i = 0; i < 2; i++) {
+            ps.extendLaunchGraceWhileAirborne(true, false);
+            assertNull(ps.tick(cfg, i * 0.3, y, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 4f, 4f, t + i * 50L).alertDetail());
+        }
+
+        // 90 ticks airborne (Wind Burst II/III arc: ascent, apex, fast dive)
+        for (int i = 2; i < 92; i++) {
+            double dy = i < 40 ? 0.55 : -0.95;
+            y = Math.max(64.5, y + dy);
+            boolean serverImpulse = i < 25;
+            ps.extendLaunchGraceWhileAirborne(false, serverImpulse);
+            var act = ps.tick(cfg, i * 0.65, y, 0, false, false, false, false, false, false, false, false, false, -1, -1, false, 4f, 4f, t + i * 50L);
+            assertNull(act.alertDetail(), "Unexpected physics flag during Wind Burst flight at tick " + i + ": " + act.alertDetail());
+            assertFalse(act.setback());
+        }
+
+        // Spear Mace hits at 4.48b and 4.29b during late Wind Burst dive must NOT false-flag
+        assertNull(ps.checkReach(cfg, 4.48f, 4f, t + 5_000L, 3.0f));
+        assertNull(ps.checkReach(cfg, 4.29f, 3f, t + 8_000L, 3.0f));
+
+        // Even without any launch packet, a steep Mace dive (dy = -1.8 b/t) must tolerate 4.48b
+        PhysicsState diver = new PhysicsState();
+        diver.reset(0, 100, 0, 0);
+        diver.tick(cfg, 0, 98.2, 0, false, false, false, false, false, false, false, false, false, -1, -1, false, 4f, 4f, t);
+        assertNull(diver.checkReach(cfg, 4.48f, 4f, t + 100L, 3.0f));
+        assertNotNull(diver.checkReach(cfg, 5.20f, 4f, t + 2_500L, 3.0f));
+
+        // Flat ground normal combat must still enforce 4.10b strictly
+        PhysicsState flat = new PhysicsState();
+        flat.reset(0, 64, 0, 0);
+        assertNotNull(flat.checkReach(cfg, 4.29f, 3f, t + 100L, 3.0f));
+    }
 }

@@ -334,7 +334,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     if profile == "rotation_snap_aimbot":
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
-        apply_network(w, rng, 15.0, 160.0, jitter_scale=1.0)
+        apply_network(w, rng, 0.0, 160.0, jitter_scale=1.0)
         for t in range(WINDOW_SIZE):
             sp = rng.uniform(0.22, 0.30)
             w[t, F_DX] = np.cos(heading) * sp
@@ -412,9 +412,9 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     elif profile == "timer_speed_drift":
         # Sustained timer acceleration (1.15x - 1.75x) OR illegal speed without potion/elytra/vehicle
         mode = rng.choice(["timer", "speed", "both"])
-        base_ping = rng.uniform(15.0, 140.0)
-        w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, 4.0, WINDOW_SIZE), 5.0, 1000.0)
-        w[:, F_MSPT] = np.clip(rng.uniform(10.0, 32.0) + rng.normal(0.0, 2.0, WINDOW_SIZE), 5.0, 200.0)
+        base_ping = rng.uniform(0.0, 160.0)
+        w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, 3.0, WINDOW_SIZE), 0.0, 1000.0)
+        w[:, F_MSPT] = np.clip(rng.uniform(0.5, 36.0) + rng.normal(0.0, 1.5, WINDOW_SIZE), 0.2, 200.0)
 
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
@@ -446,7 +446,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         # Automated attribute-swap macro (A -> B -> Attack -> A inside the same tick, F_SLOT >= 2 on attacks)
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
-        apply_network(w, rng, 15.0, 170.0, jitter_scale=1.1)
+        apply_network(w, rng, 0.0, 170.0, jitter_scale=1.1)
         manual_aim = rng.random() < 0.55
         if manual_aim:
             human_rotation(w, rng, 0.15, 1.3)
@@ -505,7 +505,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         else:
             w[:, F_SPEED_MOD] = 1.3
             w[:, F_MFLAGS] = 1.0
-            apply_network(w, rng, 15.0, 150.0, jitter_scale=1.0)
+            apply_network(w, rng, 0.0, 150.0, jitter_scale=1.0)
             for t in range(WINDOW_SIZE):
                 sp = rng.uniform(0.22, 0.30)
                 w[t, F_DX] = np.cos(heading) * sp
