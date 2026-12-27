@@ -17,7 +17,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 
 - **Async ML Behavioral Detection (`BehaviorConvGRU`):**
   - 64-tick sliding windows with 38 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, packet cadence, Levitation/Slow Falling effects, special blocks (slime/honey/cobweb/powder snow/scaffolding), and hurt/knockback state.
-  - Bounded off-thread executor queue drops windows under extreme load instead of stalling the server thread.
+  - Bounded off-thread queue using **staggered join evaluation phases** (`floorMod(uuid, stride)`) and **per-player latest-window coalescing** (each player occupies at most one pending immutable snapshot slot, replacing stale snapshots in place with fair FIFO turn, separate `MLAC-Recorder` executor so `/mlac record` never drops samples, and clean disconnect cancellation). Missing/coalesced/dropped inference never updates `WindowScorer`.
   - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
   - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
   - Suppresses ML evaluation during server-verified firework rocket boosts (`onFireworkBoost`) and capped **airborne** velocity launches (`onVelocityLaunch` / `setServerImpulseActive`) until the 64-tick window clears post-landing. Grounded impulses and normal/strong melee knockback never lock ML suppression or AutoBan grace indefinitely.
@@ -56,13 +56,13 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 From the repository root:
 
 ```bash
-# Run core unit tests (51 tests, including ONNX vs PureJava parity & jitter/Velocity checks)
+# Run core unit tests (58 tests, including ONNX vs PureJava parity, Velocity, jitter, & queue coalescing)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.9.5.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.9.6.jar
 gradle :paper:shadowJar
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.9.5.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.9.6.jar
 gradle :fabric:build
 ```
 
@@ -113,16 +113,23 @@ python eval_jitter.py --data dataset.npz --onnx ../core/src/main/resources/mlac/
 
 Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.5` model (`thr=0.85`):
+`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.6` model (`thr=0.85`):
 - **Overall held-out (`n=3,139`):** `ROC-AUC = 0.999121`, `P = 99.70%`, `R = 96.33%`, `FPR = 0.143% (3/2,103)` (`0.095%` at `thr=0.90`).
 - **Live-only held-out (`n=907`):** `ROC-AUC = 0.994027`, `P = 100.00%`, `R = 81.06%`, `FPR = 0.000% (0/775)`.
 - **Live per-profile highlights:** `live_legit_makarsbeast_pvp` `0/390` FPR (`0.77%` under `high_jitter`/`extreme_spike`), `live_legit_trulyn_v2` / `trulyn` / `elytra_glide` / `elytra_mace` `0.00%` across all jitter tiers, `live_cheat_killaura` `33/33` (`96.97%` `high_jitter`, `93.94%` `extreme_spike`), `live_cheat_velocity` `10/10` (`100%` `high_jitter`, `90.00%` `extreme_spike`), `live_cheat_boat_fly` `20/20` across all tiers, and `live_cheat_elytra_fly` `44/69 (63.77%)`.
 - **Parity:** PyTorch vs ONNX Runtime max abs diff `1.19e-07`.
 
+### Performance & Integration Benchmark (`v1.9.6`, Paper `26.4.1`)
+- **ONNX Runtime throughput:** `~91–177 µs` per 64×38 inference on 2 threads (`queue-capacity: 1024`).
+- **500-player synchronized burst:** `peakQ=54/1024`, tick `p50=0.569 ms` / `p95=1.632 ms` / `max=2.425 ms`, **`0` dropped windows (`0.0%`)**, `~13 MB` heap.
+- **Real world-geometry Anti-ESP raycasts (`500` players, `625` chunks):** sub-millisecond (`0.11–0.77 ms`/update) up to `maxRaycasts=512`.
+- **`ChunkBaitInjector` section rewriting (4 threads, `500` chunks):** `p50=37 µs`, `max=2.00 ms`, `0` errors.
+
 ### Current Limitations
 - Live recordings still come mainly from **2 legit humans** (`trulyn`, `MakarsBeast`) and **1 cheat player** (`trulyn`) across 4 cheat types; broad public-server deployment needs more diverse players and cheat clients.
+- Mild ping correlation on `live_cheat_velocity` (`91.7%` at `3ms` vs `80.0%` at `190ms`) because live Velocity cheat recordings are currently low-ping only.
 - Under synthetic `extreme_spike` latency bursts, `blink_lag_abuse` drops to `0%` and synthetic `anti_knockback_velocity` drops to `16.36%`.
-- Live in-game verification targets Paper `26.4.1`; Fabric shares `:core` and passes compilation, but its mixins still need an equivalent live smoke test.
+- Both Paper `26.4.1` and Fabric `26.4.1` are live smoke-tested (`ChunkBaitInjector`, `RttTracker`, `VELOCITY`, `ServerExplosionMixin`, coalescing queue); live tests against real multi-player human PvP & third-party cheat clients remain ongoing for v2.
 
 ## License
 
