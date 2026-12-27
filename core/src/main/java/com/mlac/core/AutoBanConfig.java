@@ -24,8 +24,14 @@ public final class AutoBanConfig {
     public float maxMspt = 65.0f;
     public long postLagCooldownMs = 10_000L;
 
-    // Per-player network stability gate
+    // Per-player network stability gate:
+    // - <= maxPingMs: normal thresholds and cooldowns
+    // - (maxPingMs, hardMaxPingMs]: half weight + longer cooldowns (harder, not impossible)
+    // - > hardMaxPingMs or NaN: strictly suppressed (fail-closed)
     public float maxPingMs = 250.0f;
+    public float hardMaxPingMs = 600.0f;
+    public float highPingCooldownMultiplier = 2.0f;
+    public long highPingHoneypotCooldownMs = 5_000L;
 
     // Server-wide anomaly circuit breaker (stops mass false bans from bugs/plugin conflicts)
     public boolean circuitBreakerEnabled = true;
@@ -38,13 +44,10 @@ public final class AutoBanConfig {
     public int honeypotEspAttacksRequired = 2;
     public int honeypotOreHitsRequired = 2;
 
-    // Tier 2: Deterministic physics violations (cooldown-separated episodes)
-    public int physicsViolationsRequired = 6;
+    // Tier 2: Multi-signal & physics consensus score (ML + specialists alone are each capped < 100, requiring corroboration)
+    public int consensusScoreRequired = 100;
     public long physicsSignalCooldownMs = 4_000L;
     public int physicsPointsPerEvent = 25;
-
-    // Tier 3: Consensus score (ML + specialists alone are each capped < 100, requiring corroboration)
-    public int consensusScoreRequired = 100;
     public int mlPointsPerEvent = 50;
     public int mlMaxPoints = 50;
     public long mlSignalCooldownMs = 10_000L;

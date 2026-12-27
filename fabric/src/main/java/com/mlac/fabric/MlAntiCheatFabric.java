@@ -38,6 +38,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.server.MinecraftServer;
@@ -289,7 +290,17 @@ public final class MlAntiCheatFabric implements ModInitializer {
                                 ServerPlayer online = srv.getPlayerList().getPlayer(id);
                                 PlayerTelemetryState st = ENGINE.get(id);
                                 long nowMs = System.currentTimeMillis();
-                                String pingStr = online != null ? (online.connection.latency() + "ms") : "offline";
+                                String pingVal = "offline";
+                                if (online != null) {
+                                    int ka = online.connection.latency();
+                                    if (st != null && st.getRttTracker().hasSample()) {
+                                        float eff = st.getEffectivePingMs(ka);
+                                        pingVal = String.format(Locale.ROOT, "%.0fms (ka=%dms%s)", eff, ka, st.getRttTracker().isSpoofSuspected() ? ", spoof?" : "");
+                                    } else {
+                                        pingVal = ka + "ms";
+                                    }
+                                }
+                                final String pingStr = pingVal;
                                 String mlStr = st != null
                                     ? String.format(
                                         Locale.ROOT,
@@ -378,7 +389,11 @@ public final class MlAntiCheatFabric implements ModInitializer {
             boolean allowFlight = sp.getAbilities().mayfly || sp.getAbilities().flying;
             float speedMod = TargetMath.speedModifier(speedAmp, slowAmp, sp.isSprinting(), dolphin);
             float jumpMod = jumpAmp >= 0 ? (jumpAmp + 1f) : 0f;
-            float pingMs = sp.connection.latency();
+            long tickNowNs = System.nanoTime();
+            if (st.getRttTracker().shouldSendPing(tickNowNs)) {
+                sp.connection.send(new ClientboundPingPacket(st.getRttTracker().recordPingSent(tickNowNs)));
+            }
+            float pingMs = st.getEffectivePingMs(sp.connection.latency());
 
             if (hasLungeSpear(sp)) {
                 st.markLungeSpearHeld(tickNowMs);

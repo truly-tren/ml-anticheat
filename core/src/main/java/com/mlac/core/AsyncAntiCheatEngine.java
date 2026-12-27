@@ -22,8 +22,6 @@ import java.util.function.Consumer;
  * Guarantees ZERO main-thread TPS drop via a bounded worker queue that drops windows under extreme load.
  */
 public final class AsyncAntiCheatEngine implements AutoCloseable {
-    private static final int MAX_QUEUE_CAPACITY = 256;
-
     private final InferenceEngine inferenceEngine;
     private volatile ScoringConfig config;
     private final Path dataDir;

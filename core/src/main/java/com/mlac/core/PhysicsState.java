@@ -438,7 +438,15 @@ public final class PhysicsState {
      * so 1-tick relative motion never false-flags.
      */
     public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, long nowMs, float allowedBaseReach) {
-        if (!cfg.enabled || !cfg.reachEnabled) return null;
+        return checkReach(cfg, eyeToBoxDist, pingMs, 0f, nowMs, allowedBaseReach);
+    }
+
+    /**
+     * Checks combat reach with server-lag ({@code serverMspt}) grace.
+     * Skips cleanly during server lag spikes to avoid false positives.
+     */
+    public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, float serverMspt, long nowMs, float allowedBaseReach) {
+        if (!cfg.enabled || !cfg.reachEnabled || serverMspt > cfg.maxMsptGrace) return null;
         float baseLimit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
         float extra = Math.max(0f, allowedBaseReach - 3.0f);
         boolean launchActive = knockbackGraceTicks > 0 || launchGraceCapTicks > 0 || exemptTailTicks > 0;
@@ -544,13 +552,29 @@ public final class PhysicsState {
     }
 
     public String checkFastBreak(PhysicsConfig cfg, float actualTicks, float expectedTicks, long nowMs) {
+        return checkFastBreak(cfg, actualTicks, expectedTicks, 0f, 0f, nowMs);
+    }
+
+    /**
+     * Checks FastBreak with server-lag ({@code serverMspt}) grace and mild ping tolerance.
+     */
+    public String checkFastBreak(PhysicsConfig cfg, float actualTicks, float expectedTicks, float pingMs, float serverMspt, long nowMs) {
         if (!cfg.enabled || !cfg.fastBreakEnabled) return null;
+        if (serverMspt > cfg.maxMsptGrace) {
+            fastBreakStreak = Math.max(0, fastBreakStreak - 1);
+            return null;
+        }
         if (expectedTicks < cfg.minExpectedBreakTicks) {
             fastBreakStreak = 0;
             return null;
         }
+        float pingTol = 0f;
+        if (pingMs > 120f) {
+            pingTol = Math.min(0.15f, (pingMs - 120f) / 200f * 0.15f);
+        }
+        float minRatio = Math.max(0.25f, cfg.minBreakRatio - pingTol);
         float ratio = actualTicks / expectedTicks;
-        if (ratio < cfg.minBreakRatio) {
+        if (ratio < minRatio) {
             fastBreakStreak++;
             if (fastBreakStreak >= cfg.fastBreakStreak && (nowMs - lastBreakAlertMs) >= cfg.alertCooldownMs) {
                 lastBreakAlertMs = nowMs;

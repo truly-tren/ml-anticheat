@@ -57,7 +57,7 @@ class AutoBanUnitTest {
         assertNull(engine.recordSignal(id, "Suspect", AutoBanEngine.SignalType.PHYSICS, "fly 1", 50f, 15f, 100, t + 250_000L));
         AutoBanEngine.BanDecision dec = engine.recordSignal(id, "Suspect", AutoBanEngine.SignalType.PHYSICS, "fly 2", 50f, 15f, 100, t + 260_000L);
         assertNotNull(dec);
-        assertEquals("TIER3_CONSENSUS", dec.tier());
+        assertEquals("TIER2_CONSENSUS", dec.tier());
         assertEquals(1, bans.size());
     }
 

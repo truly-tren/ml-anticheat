@@ -72,8 +72,9 @@ public final class PlayerTelemetryState {
     private boolean leftGroundDuringLaunch = false;
     private long lastLungeSpearMs = -1_000_000L;
 
-    // Scorer, deterministic physics, and specialist trackers (v1.5)
+    // Scorer, deterministic physics, RTT tracker, and specialist trackers (v1.5)
     private final WindowScorer scorer;
+    private final RttTracker rttTracker = new RttTracker();
     private final PhysicsState physics = new PhysicsState();
     private final MiningBehaviorTracker miningTracker = new MiningBehaviorTracker();
     private final BaritoneDetector baritoneDetector = new BaritoneDetector();
@@ -92,6 +93,7 @@ public final class PlayerTelemetryState {
         float yaw, float pitch, boolean hasRot,
         boolean onGround, boolean horizCollision, long nowNs
     ) {
+        rttTracker.onClientPacket(nowNs);
         if (lastMovePacketNs > 0L) {
             float dtMs = (nowNs - lastMovePacketNs) / 1_000_000.0f;
             if (dtMs >= 0f && dtMs <= 500f) {
@@ -524,5 +526,13 @@ public final class PlayerTelemetryState {
 
     public synchronized boolean isMlSuppressed() {
         return mlVelocitySuppressTicks > 0 || mlFireworkSuppressTicks > 0;
+    }
+
+    public RttTracker getRttTracker() {
+        return rttTracker;
+    }
+
+    public float getEffectivePingMs(float keepAliveLatencyMs) {
+        return rttTracker.effectivePingMs(keepAliveLatencyMs, System.nanoTime());
     }
 }

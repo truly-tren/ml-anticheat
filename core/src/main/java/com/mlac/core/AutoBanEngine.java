@@ -10,6 +10,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -113,10 +114,12 @@ public final class AutoBanEngine {
         long graceUntilMs = 0L;
         long lastActivityMs = 0L;
 
-        int espAttackCount = 0;
-        int oreHitCount = 0;
+        int espAttackHalfUnits = 0;
+        long lastEspAttackMs = -1_000_000_000L;
+        int oreHitHalfUnits = 0;
+        long lastOreHitMs = -1_000_000_000L;
 
-        int physicsCount = 0;
+        int physicsPoints = 0;
         long lastPhysicsMs = -1_000_000_000L;
 
         int mlPoints = 0;
@@ -138,9 +141,9 @@ public final class AutoBanEngine {
 
         void decayIfStale(long nowMs, long decayMs) {
             if (decayMs > 0 && lastActivityMs > 0 && (nowMs - lastActivityMs) > decayMs) {
-                espAttackCount = 0;
-                oreHitCount = 0;
-                physicsCount = 0;
+                espAttackHalfUnits = 0;
+                oreHitHalfUnits = 0;
+                physicsPoints = 0;
                 mlPoints = 0;
                 baritonePoints = 0;
                 xrayPoints = 0;
@@ -158,9 +161,8 @@ public final class AutoBanEngine {
             lastActivityMs = entry.timestampMs();
         }
 
-        int consensusScore(AutoBanConfig cfg) {
-            int physicsPts = physicsCount * cfg.physicsPointsPerEvent;
-            return physicsPts + mlPoints + baritonePoints + xrayPoints + espStarePoints + attrSwapPoints;
+        int consensusScore() {
+            return physicsPoints + mlPoints + baritonePoints + xrayPoints + espStarePoints + attrSwapPoints;
         }
     }
 
@@ -302,11 +304,20 @@ public final class AutoBanEngine {
             return null;
         }
 
-        // Fail-closed per-player ping gate
-        if (Float.isNaN(pingMs) || pingMs > cfg.maxPingMs) {
+        // Fail-closed per-player ping gate:
+        // - NaN or > hardMaxPingMs: strictly suppressed
+        // - (maxPingMs, hardMaxPingMs]: half weight + longer cooldowns (harder, not impossible)
+        float hardCap = Math.max(cfg.maxPingMs, cfg.hardMaxPingMs);
+        if (Float.isNaN(pingMs) || pingMs > hardCap) {
             totalSuppressedBySafety.incrementAndGet();
             return null;
         }
+        boolean highPing = pingMs > cfg.maxPingMs;
+        int unitWeight = highPing ? 1 : 2;
+        float cdMult = highPing ? Math.max(1.0f, cfg.highPingCooldownMultiplier) : 1.0f;
+        int physPts = highPing ? Math.max(1, cfg.physicsPointsPerEvent / 2) : cfg.physicsPointsPerEvent;
+        int mlPts = highPing ? Math.max(1, cfg.mlPointsPerEvent / 2) : cfg.mlPointsPerEvent;
+        int specPts = highPing ? Math.max(1, cfg.specialistPointsPerEvent / 2) : cfg.specialistPointsPerEvent;
 
         PlayerEvidence pe = players.computeIfAbsent(playerId, k -> new PlayerEvidence());
         BanDecision decision = null;
@@ -324,47 +335,57 @@ public final class AutoBanEngine {
 
             boolean counted = switch (type) {
                 case HONEYPOT_ESP_ATTACK -> {
-                    pe.espAttackCount++;
+                    if (highPing && (nowMs - pe.lastEspAttackMs) < cfg.highPingHoneypotCooldownMs) yield false;
+                    pe.lastEspAttackMs = nowMs;
+                    pe.espAttackHalfUnits += unitWeight;
                     yield true;
                 }
                 case HONEYPOT_ORE_HIT -> {
-                    pe.oreHitCount++;
+                    if (highPing && (nowMs - pe.lastOreHitMs) < cfg.highPingHoneypotCooldownMs) yield false;
+                    pe.lastOreHitMs = nowMs;
+                    pe.oreHitHalfUnits += unitWeight;
                     yield true;
                 }
                 case PHYSICS -> {
-                    if ((nowMs - pe.lastPhysicsMs) < cfg.physicsSignalCooldownMs) yield false;
+                    long cd = (long) Math.ceil(cfg.physicsSignalCooldownMs * cdMult);
+                    if ((nowMs - pe.lastPhysicsMs) < cd) yield false;
                     pe.lastPhysicsMs = nowMs;
-                    pe.physicsCount++;
+                    pe.physicsPoints += physPts;
                     yield true;
                 }
                 case ML -> {
-                    if ((nowMs - pe.lastMlMs) < cfg.mlSignalCooldownMs) yield false;
+                    long cd = (long) Math.ceil(cfg.mlSignalCooldownMs * cdMult);
+                    if ((nowMs - pe.lastMlMs) < cd) yield false;
                     pe.lastMlMs = nowMs;
-                    pe.mlPoints = Math.min(cfg.mlMaxPoints, pe.mlPoints + cfg.mlPointsPerEvent);
+                    pe.mlPoints = Math.min(cfg.mlMaxPoints, pe.mlPoints + mlPts);
                     yield true;
                 }
                 case BARITONE -> {
-                    if ((nowMs - pe.lastBaritoneMs) < cfg.specialistCooldownMs) yield false;
+                    long cd = (long) Math.ceil(cfg.specialistCooldownMs * cdMult);
+                    if ((nowMs - pe.lastBaritoneMs) < cd) yield false;
                     pe.lastBaritoneMs = nowMs;
-                    pe.baritonePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.baritonePoints + cfg.specialistPointsPerEvent);
+                    pe.baritonePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.baritonePoints + specPts);
                     yield true;
                 }
                 case XRAY_HEURISTIC -> {
-                    if ((nowMs - pe.lastXrayMs) < cfg.specialistCooldownMs) yield false;
+                    long cd = (long) Math.ceil(cfg.specialistCooldownMs * cdMult);
+                    if ((nowMs - pe.lastXrayMs) < cd) yield false;
                     pe.lastXrayMs = nowMs;
-                    pe.xrayPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.xrayPoints + cfg.specialistPointsPerEvent);
+                    pe.xrayPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.xrayPoints + specPts);
                     yield true;
                 }
                 case HONEYPOT_ESP_STARE -> {
-                    if ((nowMs - pe.lastEspStareMs) < cfg.specialistCooldownMs) yield false;
+                    long cd = (long) Math.ceil(cfg.specialistCooldownMs * cdMult);
+                    if ((nowMs - pe.lastEspStareMs) < cd) yield false;
                     pe.lastEspStareMs = nowMs;
-                    pe.espStarePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.espStarePoints + cfg.specialistPointsPerEvent);
+                    pe.espStarePoints = Math.min(cfg.specialistMaxPointsPerSource, pe.espStarePoints + specPts);
                     yield true;
                 }
                 case ATTRIBUTE_SWAP -> {
-                    if ((nowMs - pe.lastAttrSwapMs) < cfg.specialistCooldownMs) yield false;
+                    long cd = (long) Math.ceil(cfg.specialistCooldownMs * cdMult);
+                    if ((nowMs - pe.lastAttrSwapMs) < cd) yield false;
                     pe.lastAttrSwapMs = nowMs;
-                    pe.attrSwapPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.attrSwapPoints + cfg.specialistPointsPerEvent);
+                    pe.attrSwapPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.attrSwapPoints + specPts);
                     yield true;
                 }
             };
@@ -377,24 +398,23 @@ public final class AutoBanEngine {
 
             String tier = null;
             String reason = null;
-            if (pe.espAttackCount >= Math.max(1, cfg.honeypotEspAttacksRequired)) {
+            int espReqUnits = Math.max(1, cfg.honeypotEspAttacksRequired) * 2;
+            int oreReqUnits = Math.max(1, cfg.honeypotOreHitsRequired) * 2;
+            if (pe.espAttackHalfUnits >= espReqUnits) {
                 tier = "TIER1_HONEYPOT_ESP";
-                reason = "Confirmed hidden ESP/KillAura bait attacks (" + pe.espAttackCount + ")";
-            } else if (pe.oreHitCount >= Math.max(1, cfg.honeypotOreHitsRequired)) {
+                reason = "Confirmed hidden ESP/KillAura bait attacks (" + formatHalfUnits(pe.espAttackHalfUnits) + ")";
+            } else if (pe.oreHitHalfUnits >= oreReqUnits) {
                 tier = "TIER1_HONEYPOT_ORE";
-                reason = "Confirmed buried X-Ray bait ore hits (" + pe.oreHitCount + ")";
-            } else if (pe.physicsCount >= Math.max(1, cfg.physicsViolationsRequired)) {
-                tier = "TIER2_PHYSICS";
-                reason = "Sustained deterministic physics violations (" + pe.physicsCount + ")";
+                reason = "Confirmed buried X-Ray bait ore hits (" + formatHalfUnits(pe.oreHitHalfUnits) + ")";
             } else {
-                int score = pe.consensusScore(cfg);
+                int score = pe.consensusScore();
                 if (score >= Math.max(1, cfg.consensusScoreRequired)) {
-                    tier = "TIER3_CONSENSUS";
+                    tier = "TIER2_CONSENSUS";
                     reason = String.format(
                         Locale.ROOT,
-                        "Multi-signal consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d, attrSwap=%d)",
+                        "Consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d, attrSwap=%d)",
                         score, cfg.consensusScoreRequired,
-                        pe.physicsCount * cfg.physicsPointsPerEvent,
+                        pe.physicsPoints,
                         pe.mlPoints, pe.baritonePoints, pe.xrayPoints, pe.espStarePoints, pe.attrSwapPoints
                     );
                 }
@@ -517,7 +537,7 @@ public final class AutoBanEngine {
             }
             recentTriggers.addLast(new TriggerMark(nowMs, triggeringPlayer));
 
-            Set<UUID> uniquePlayers = ConcurrentHashMap.newKeySet();
+            Set<UUID> uniquePlayers = new HashSet<>(recentTriggers.size() * 2 + 1);
             for (TriggerMark tm : recentTriggers) {
                 uniquePlayers.add(tm.playerId());
             }
@@ -752,13 +772,20 @@ public final class AutoBanEngine {
             boolean inGrace = nowMs < pe.graceUntilMs;
             return String.format(
                 Locale.ROOT,
-                "pts=%d/%d esp=%d ore=%d phys=%d ml=%d bar=%d xray=%d stare=%d swap=%d hist=%d grace=%s latched=%s wave=%s banned=%s",
-                pe.consensusScore(cfg), cfg.consensusScoreRequired,
-                pe.espAttackCount, pe.oreHitCount, pe.physicsCount,
+                "pts=%d/%d esp=%s ore=%s phys=%d ml=%d bar=%d xray=%d stare=%d swap=%d hist=%d grace=%s latched=%s wave=%s banned=%s",
+                pe.consensusScore(), cfg.consensusScoreRequired,
+                formatHalfUnits(pe.espAttackHalfUnits), formatHalfUnits(pe.oreHitHalfUnits), pe.physicsPoints,
                 pe.mlPoints, pe.baritonePoints, pe.xrayPoints,
                 pe.espStarePoints, pe.attrSwapPoints,
                 pe.history.size(), inGrace, pe.bannedLatched, pendingWave, knownBanned
             );
         }
+    }
+
+    private static String formatHalfUnits(int halfUnits) {
+        if ((halfUnits & 1) == 0) {
+            return Integer.toString(halfUnits / 2);
+        }
+        return String.format(Locale.ROOT, "%.1f", halfUnits * 0.5);
     }
 }

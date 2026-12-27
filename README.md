@@ -36,9 +36,8 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 - **Automated Permanent Ban Engine (`AutoBanEngine`):**
   - Evidence-tiered permanent bans (`BAN` default, plus `WAVE` and `SHADOW` modes) with no temp-ban ladder required.
   - **Tier 1:** 2+ hidden ESP bait attacks (`HoneypotEspTrap`) or 2+ distinct buried bait ore hits (`HoneypotOreTrap`).
-  - **Tier 2:** 6+ cooldown-separated deterministic physics violations.
-  - **Tier 3:** Multi-signal consensus (`>= 100` points) — ML and each specialist are individually capped at `50`, so probabilistic signals require independent corroboration.
-  - Fail-closed safety gates: MSPT lag freeze + post-lag cooldown, per-player ping and grace-window gates, one-shot ban latch, server-wide anomaly circuit breaker, and JSONL evidence logs at `evidence/bans.jsonl`.
+  - **Tier 2:** Consensus score (`>= 100` points) — 4+ cooldown-separated deterministic physics violations (`25 pts` each) or corroborated signals; ML and each specialist are individually capped at `50`, so probabilistic signals require independent corroboration.
+  - Fail-closed safety gates: MSPT lag freeze + post-lag cooldown, tiered ping gate (`250 ms` normal, `250–600 ms` half weight & 2x cooldown, `> 600 ms` suppressed) backed by hardened Ping/Pong RTT tracking, grace-window gates, one-shot ban latch, server-wide anomaly circuit breaker, and JSONL evidence logs at `evidence/bans.jsonl`.
 - **Distance-Gated Anti-ESP (`AntiEspState`):**
   - Players closer than `min-distance` (default 16 blocks) remain visible; distant occluded players are hidden with hysteresis and a hard per-update raycast budget.
 

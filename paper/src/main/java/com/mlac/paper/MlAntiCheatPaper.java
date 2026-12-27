@@ -36,6 +36,8 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
+import net.minecraft.network.protocol.common.ClientboundPingPacket;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
@@ -285,7 +287,16 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                                 Player online = Bukkit.getPlayer(id);
                                 PlayerTelemetryState st = engine.get(id);
                                 long nowMs = System.currentTimeMillis();
-                                String pingStr = online != null ? (((CraftPlayer) online).getHandle().connection.latency() + "ms") : "offline";
+                                String pingStr = "offline";
+                                if (online != null) {
+                                    int ka = ((CraftPlayer) online).getHandle().connection.latency();
+                                    if (st != null && st.getRttTracker().hasSample()) {
+                                        float eff = st.getEffectivePingMs(ka);
+                                        pingStr = String.format(Locale.ROOT, "%.0fms (ka=%dms%s)", eff, ka, st.getRttTracker().isSpoofSuspected() ? ", spoof?" : "");
+                                    } else {
+                                        pingStr = ka + "ms";
+                                    }
+                                }
                                 String mlStr = st != null
                                     ? String.format(
                                         Locale.ROOT,
@@ -439,6 +450,12 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         if (sp == null) return;
         PlayerTelemetryState st = engine.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
 
+        if (msg instanceof ServerboundPongPacket pong) {
+            st.getRttTracker().onPong(pong.getId(), nowNs);
+            return;
+        }
+        st.getRttTracker().onClientPacket(nowNs);
+
         if (msg instanceof ServerboundMovePlayerPacket mp) {
             st.onMovePacket(
                 mp.getX(0.0), mp.getY(0.0), mp.getZ(0.0), mp.hasPosition(),
@@ -448,7 +465,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         } else if (msg instanceof ServerboundSetCarriedItemPacket sci) {
             st.onSlotSwitch();
             int slot = sci.getSlot();
-            float ping = sp.connection.latency();
+            float ping = st.getEffectivePingMs(sp.connection.latency());
             float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
             long swapNowMs = System.currentTimeMillis();
             if (slot >= 0 && slot < 9) {
@@ -480,7 +497,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             });
         } else if (msg instanceof ServerboundAttackPacket atk) {
             int entityId = atk.entityId();
-            st.getAttributeSwapDetector().onAttack(nowNs, sp.connection.latency(), sp.level().getServer().getCurrentSmoothedTickTime());
+            st.getAttributeSwapDetector().onAttack(nowNs, st.getEffectivePingMs(sp.connection.latency()), sp.level().getServer().getCurrentSmoothedTickTime());
             sp.level().getServer().execute(() -> {
                 HoneypotEspTrap trap = st.getHoneypotEspTrap();
                 if (trap.matchesActive(entityId)) {
@@ -488,7 +505,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     boolean occluded = isBaitOccluded(sp, sp.level(), trap);
                     String espHit = trap.onAttack(entityId, occluded);
                     if (espHit != null) {
-                        float ping = sp.connection.latency();
+                        float ping = st.getEffectivePingMs(sp.connection.latency());
                         float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
                         emitPhysicsAlert(sp.getGameProfile().name(), espHit, ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
@@ -504,11 +521,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     float ang = TargetMath.angleDeltaDegrees(eye.x, eye.y, eye.z, sp.getYRot(), sp.getXRot(), center.x, center.y, center.z);
                     st.onAttack(dist, ang);
                     float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
-                    float ping = sp.connection.latency();
+                    float ping = st.getEffectivePingMs(sp.connection.latency());
                     float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
                     long atkNowMs = System.currentTimeMillis();
                     float allowedReach = allowedBaseReach(sp);
-                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, atkNowMs, allowedReach);
+                    String reachAlert = st.getPhysics().checkReach(physicsConfig, boxDist, ping, mspt, atkNowMs, allowedReach);
                     if (reachAlert != null) {
                         emitPhysicsAlert(sp.getGameProfile().name(), reachAlert, ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, reachAlert, ping, mspt);
@@ -544,7 +561,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         sp.connection.send(new ClientboundBlockUpdatePacket(restorePos, level.getBlockState(restorePos)));
                     }
                     if (reaction.alertDetail() != null) {
-                        float ping = sp.connection.latency();
+                        float ping = st.getEffectivePingMs(sp.connection.latency());
                         float mspt = level.getServer().getCurrentSmoothedTickTime();
                         emitPhysicsAlert(sp.getGameProfile().name(), reaction.alertDetail(), ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
@@ -558,7 +575,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             bcls, pos.getX(), pos.getY(), pos.getZ(), hidden, nowMs
                         );
                         if (xrayAlert != null) {
-                            float ping = sp.connection.latency();
+                            float ping = st.getEffectivePingMs(sp.connection.latency());
                             float mspt = level.getServer().getCurrentSmoothedTickTime();
                             emitPhysicsAlert(sp.getGameProfile().name(), xrayAlert, ping, mspt);
                             recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.XRAY_HEURISTIC, xrayAlert, ping, mspt);
@@ -572,15 +589,17 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 // Dispatch on server thread so STOP stays strictly FIFO-ordered after START
                 sp.level().getServer().execute(() -> {
                     if (st.onStopBreak()) {
+                        float ping = st.getEffectivePingMs(sp.connection.latency());
+                        float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
                         String brkAlert = st.getPhysics().checkFastBreak(
                             physicsConfig,
                             st.getLastBreakActualTicks(),
                             st.getLastBreakExpectedTicks(),
+                            ping,
+                            mspt,
                             System.currentTimeMillis()
                         );
                         if (brkAlert != null) {
-                            float ping = sp.connection.latency();
-                            float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
                             emitPhysicsAlert(sp.getGameProfile().name(), brkAlert, ping, mspt);
                             recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, brkAlert, ping, mspt);
                         }
@@ -642,7 +661,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             boolean allowFlight = sp.getAbilities().mayfly || sp.getAbilities().flying;
             float speedMod = TargetMath.speedModifier(speedAmp, slowAmp, sp.isSprinting(), dolphin);
             float jumpMod = jumpAmp >= 0 ? (jumpAmp + 1f) : 0f;
-            float pingMs = sp.connection.latency();
+            long tickNowNs = System.nanoTime();
+            if (st.getRttTracker().shouldSendPing(tickNowNs)) {
+                sp.connection.send(new ClientboundPingPacket(st.getRttTracker().recordPingSent(tickNowNs)));
+            }
+            float pingMs = st.getEffectivePingMs(sp.connection.latency());
 
             if (hasLungeSpear(sp)) {
                 st.markLungeSpearHeld(System.currentTimeMillis());
@@ -1232,6 +1255,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         ab.maxMspt = (float) getConfig().getDouble("auto-ban.max-mspt", ab.maxMspt);
         ab.postLagCooldownMs = getConfig().getLong("auto-ban.post-lag-cooldown-ms", ab.postLagCooldownMs);
         ab.maxPingMs = (float) getConfig().getDouble("auto-ban.max-ping-ms", ab.maxPingMs);
+        ab.hardMaxPingMs = (float) getConfig().getDouble("auto-ban.hard-max-ping-ms", ab.hardMaxPingMs);
+        ab.highPingCooldownMultiplier = (float) getConfig().getDouble("auto-ban.high-ping-cooldown-multiplier", ab.highPingCooldownMultiplier);
+        ab.highPingHoneypotCooldownMs = getConfig().getLong("auto-ban.high-ping-honeypot-cooldown-ms", ab.highPingHoneypotCooldownMs);
         ab.circuitBreakerEnabled = getConfig().getBoolean("auto-ban.circuit-breaker-enabled", ab.circuitBreakerEnabled);
         ab.circuitBreakerWindowMs = getConfig().getLong("auto-ban.circuit-breaker-window-ms", ab.circuitBreakerWindowMs);
         ab.circuitBreakerMinPlayers = getConfig().getInt("auto-ban.circuit-breaker-min-players", ab.circuitBreakerMinPlayers);
@@ -1239,7 +1265,6 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         ab.circuitBreakerFreezeMs = getConfig().getLong("auto-ban.circuit-breaker-freeze-ms", ab.circuitBreakerFreezeMs);
         ab.honeypotEspAttacksRequired = getConfig().getInt("auto-ban.honeypot-esp-attacks-required", ab.honeypotEspAttacksRequired);
         ab.honeypotOreHitsRequired = getConfig().getInt("auto-ban.honeypot-ore-hits-required", ab.honeypotOreHitsRequired);
-        ab.physicsViolationsRequired = getConfig().getInt("auto-ban.physics-violations-required", ab.physicsViolationsRequired);
         ab.physicsSignalCooldownMs = getConfig().getLong("auto-ban.physics-signal-cooldown-ms", ab.physicsSignalCooldownMs);
         ab.physicsPointsPerEvent = getConfig().getInt("auto-ban.physics-points-per-event", ab.physicsPointsPerEvent);
         ab.consensusScoreRequired = getConfig().getInt("auto-ban.consensus-score-required", ab.consensusScoreRequired);

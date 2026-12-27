@@ -84,8 +84,14 @@ auto-ban:
   # Global fail-closed server lag gate (also freezes for post-lag-cooldown-ms AFTER recovery)
   max-mspt: 65.0
   post-lag-cooldown-ms: 10000
-  # Per-player ping stability gate
+  # Per-player ping stability gate:
+  # - <= max-ping-ms: normal thresholds & cooldowns
+  # - (max-ping-ms, hard-max-ping-ms]: half weight + longer cooldowns (harder, not impossible)
+  # - > hard-max-ping-ms: strictly suppressed (fail-closed)
   max-ping-ms: 250.0
+  hard-max-ping-ms: 600.0
+  high-ping-cooldown-multiplier: 2.0
+  high-ping-honeypot-cooldown-ms: 5000
   # Server-wide anomaly circuit breaker (prevents mass false bans on bugs/plugin conflicts)
   circuit-breaker-enabled: true
   circuit-breaker-window-ms: 60000
@@ -95,12 +101,10 @@ auto-ban:
   # Tier 1: Honeypot proof (permanent ban)
   honeypot-esp-attacks-required: 2
   honeypot-ore-hits-required: 2
-  # Tier 2: Sustained deterministic physics violations
-  physics-violations-required: 6
+  # Tier 2: Consensus score (4x physics at 25pts = 100; ML & each specialist capped < 100)
+  consensus-score-required: 100
   physics-signal-cooldown-ms: 4000
   physics-points-per-event: 25
-  # Tier 3: Multi-signal consensus (ML alone and each specialist alone are capped < 100)
-  consensus-score-required: 100
   ml-points-per-event: 50
   ml-max-points: 50
   ml-signal-cooldown-ms: 10000

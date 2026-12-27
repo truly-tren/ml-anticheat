@@ -5,6 +5,7 @@ import com.mlac.core.PlayerTelemetryState;
 import com.mlac.fabric.MlAntiCheatFabric;
 import io.netty.channel.ChannelFutureListener;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
@@ -23,6 +24,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(ServerCommonPacketListenerImpl.class)
 public abstract class ServerCommonPacketListenerImplMixin {
+    @Inject(method = "handlePong", at = @At("HEAD"))
+    private void mlac$onPong(ServerboundPongPacket packet, CallbackInfo ci) {
+        if (!((Object) this instanceof ServerGamePacketListenerImpl game)) return;
+        ServerPlayer sp = game.player;
+        if (sp == null) return;
+        AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
+        if (engine == null) return;
+        PlayerTelemetryState st = engine.get(sp.getUUID());
+        if (st != null) {
+            st.getRttTracker().onPong(packet.getId(), System.nanoTime());
+        }
+    }
+
     @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;)V", at = @At("HEAD"))
     private void mlac$onOutboundPacket(Packet<?> packet, ChannelFutureListener listener, CallbackInfo ci) {
         if (!((Object) this instanceof ServerGamePacketListenerImpl game)) return;

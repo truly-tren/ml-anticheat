@@ -69,14 +69,16 @@ public abstract class ServerGamePacketListenerImplMixin {
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
         PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
-        st.getAttributeSwapDetector().onAttack(System.nanoTime(), player.connection.latency(), player.level().getServer().getCurrentSmoothedTickTime());
+        long nowNs = System.nanoTime();
+        st.getRttTracker().onClientPacket(nowNs);
+        st.getAttributeSwapDetector().onAttack(nowNs, st.getEffectivePingMs(player.connection.latency()), player.level().getServer().getCurrentSmoothedTickTime());
         com.mlac.core.HoneypotEspTrap trap = st.getHoneypotEspTrap();
         if (trap.matchesActive(packet.entityId())) {
             player.connection.send(new ClientboundRemoveEntitiesPacket(packet.entityId()));
             boolean occluded = MlAntiCheatFabric.isBaitOccluded(player, player.level(), trap);
             String espHit = trap.onAttack(packet.entityId(), occluded);
             if (espHit != null) {
-                float ping = player.connection.latency();
+                float ping = st.getEffectivePingMs(player.connection.latency());
                 float mspt = player.level().getServer().getCurrentSmoothedTickTime();
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), espHit, ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
@@ -92,11 +94,11 @@ public abstract class ServerGamePacketListenerImplMixin {
             float ang = TargetMath.angleDeltaDegrees(eye.x, eye.y, eye.z, player.getYRot(), player.getXRot(), center.x, center.y, center.z);
             st.onAttack(dist, ang);
             float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
-            float ping = player.connection.latency();
+            float ping = st.getEffectivePingMs(player.connection.latency());
             float mspt = player.level().getServer().getCurrentSmoothedTickTime();
             long atkNowMs = System.currentTimeMillis();
             float allowedReach = mlac$allowedBaseReach(player);
-            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, atkNowMs, allowedReach);
+            String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, mspt, atkNowMs, allowedReach);
             if (reachAlert != null) {
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reachAlert, ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, reachAlert, ping, mspt);
@@ -121,6 +123,7 @@ public abstract class ServerGamePacketListenerImplMixin {
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
         PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+        st.getRttTracker().onClientPacket(System.nanoTime());
         ServerboundPlayerActionPacket.Action action = packet.getAction();
         if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
             ServerLevel level = player.level();
@@ -138,7 +141,7 @@ public abstract class ServerGamePacketListenerImplMixin {
                 player.connection.send(new ClientboundBlockUpdatePacket(restorePos, level.getBlockState(restorePos)));
             }
             if (reaction.alertDetail() != null) {
-                float ping = player.connection.latency();
+                float ping = st.getEffectivePingMs(player.connection.latency());
                 float mspt = level.getServer().getCurrentSmoothedTickTime();
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reaction.alertDetail(), ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
@@ -152,7 +155,7 @@ public abstract class ServerGamePacketListenerImplMixin {
                     bcls, pos.getX(), pos.getY(), pos.getZ(), hidden, nowMs
                 );
                 if (xrayAlert != null) {
-                    float ping = player.connection.latency();
+                    float ping = st.getEffectivePingMs(player.connection.latency());
                     float mspt = level.getServer().getCurrentSmoothedTickTime();
                     MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), xrayAlert, ping, mspt);
                     MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.XRAY_HEURISTIC, xrayAlert, ping, mspt);
@@ -163,15 +166,17 @@ public abstract class ServerGamePacketListenerImplMixin {
             }
         } else if (action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) {
             if (st.onStopBreak()) {
+                float ping = st.getEffectivePingMs(player.connection.latency());
+                float mspt = player.level().getServer().getCurrentSmoothedTickTime();
                 String brkAlert = st.getPhysics().checkFastBreak(
                     MlAntiCheatFabric.getPhysicsConfig(),
                     st.getLastBreakActualTicks(),
                     st.getLastBreakExpectedTicks(),
+                    ping,
+                    mspt,
                     System.currentTimeMillis()
                 );
                 if (brkAlert != null) {
-                    float ping = player.connection.latency();
-                    float mspt = player.level().getServer().getCurrentSmoothedTickTime();
                     MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), brkAlert, ping, mspt);
                     MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, brkAlert, ping, mspt);
                 }
@@ -223,9 +228,11 @@ public abstract class ServerGamePacketListenerImplMixin {
         if (slot >= 0 && slot < 9 && mlac$isLungeSpear(player.getInventory().getItem(slot), player.level())) {
             st.markLungeSpearHeld(System.currentTimeMillis());
         }
-        float ping = player.connection.latency();
+        long swapNowNs = System.nanoTime();
+        st.getRttTracker().onClientPacket(swapNowNs);
+        float ping = st.getEffectivePingMs(player.connection.latency());
         float mspt = player.level().getServer().getCurrentSmoothedTickTime();
-        String swapAlert = st.getAttributeSwapDetector().onSlotChange(slot, System.nanoTime(), ping, mspt);
+        String swapAlert = st.getAttributeSwapDetector().onSlotChange(slot, swapNowNs, ping, mspt);
         if (swapAlert != null) {
             MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), swapAlert, ping, mspt);
             MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.ATTRIBUTE_SWAP, swapAlert, ping, mspt);
