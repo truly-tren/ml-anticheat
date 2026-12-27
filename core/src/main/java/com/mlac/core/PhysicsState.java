@@ -56,6 +56,18 @@ public final class PhysicsState {
     private int fastBreakStreak = 0;
     private long lastBreakAlertMs = -1_000_000L;
 
+    // Blatant Velocity / Anti-KB state (single pending KB window; never overwritten during spam hits)
+    private boolean pendingVel = false;
+    private double velExpH = 0.0, velExpY = 0.0;
+    private double velDirX = 0.0, velDirZ = 0.0;
+    private double velStartX = 0.0, velStartY = 0.0, velStartZ = 0.0;
+    private double velBestProjH = 0.0, velBestDy = 0.0;
+    private double velInitialDy = 0.0;
+    private int velRemainingTicks = 0;
+    private int velocityStreak = 0;
+    private long lastVelocityFlagMs = -1_000_000L;
+    private long lastVelocityAlertMs = -1_000_000L;
+
     public void reset(double x, double y, double z, int grace) {
         this.lastX = x;
         this.lastY = y;
@@ -87,6 +99,10 @@ public final class PhysicsState {
         this.hitboxStreak = 0;
         this.noSlowStreak = 0;
         this.fastBreakStreak = 0;
+        synchronized (this) {
+            this.pendingVel = false;
+            this.velocityStreak = 0;
+        }
     }
 
     public void grantGrace(int ticks) {
@@ -547,6 +563,135 @@ public final class PhysicsState {
             }
         } else {
             noSlowStreak = Math.max(0, noSlowStreak - 1);
+        }
+        return null;
+    }
+
+    /**
+     * Records a server-sent velocity/impulse packet (knockback, Wind Burst, Wind Charge, explosion)
+     * so {@link #checkVelocity} can verify blatant Anti-KB over a ping-compensated window.
+     * Keeps the current pending check alive if one is already running so spam-hits cannot bypass it.
+     */
+    public synchronized void recordExpectedVelocity(PhysicsConfig cfg, double vx, double vy, double vz, float pingMs) {
+        if (!initialized || !cfg.enabled || !cfg.velocityEnabled || pendingVel) {
+            return;
+        }
+        if (Double.isNaN(vx) || Double.isNaN(vy) || Double.isNaN(vz)
+            || Double.isInfinite(vx) || Double.isInfinite(vy) || Double.isInfinite(vz)) {
+            return;
+        }
+        double velH = Math.hypot(vx, vz);
+        if (velH < cfg.velocityMinExpectedH && vy < cfg.velocityMinExpectedY) {
+            return;
+        }
+        if (velH > 1e-4) {
+            velDirX = vx / velH;
+            velDirZ = vz / velH;
+        } else {
+            velDirX = 0.0;
+            velDirZ = 0.0;
+        }
+        velExpH = velH;
+        velExpY = vy;
+        velStartX = lastX;
+        velStartY = lastY;
+        velStartZ = lastZ;
+        velInitialDy = lastDy;
+        velBestProjH = 0.0;
+        velBestDy = 0.0;
+        int waitTicks = Math.max(2, Math.min(12, Math.round(Math.max(0f, pingMs) / 50f) + 2));
+        velRemainingTicks = waitTicks + 6;
+        pendingVel = true;
+    }
+
+    public synchronized boolean hasPendingVelocity() {
+        return pendingVel;
+    }
+
+    public synchronized double getPendingVelDirX() {
+        return velDirX;
+    }
+
+    public synchronized double getPendingVelDirZ() {
+        return velDirZ;
+    }
+
+    /**
+     * Conservative blatant-only Velocity / Anti-KB check.
+     * Strictly exempts walls/ceilings, liquids, climbables, special blocks (webs/honey/snow),
+     * shield blocking, vehicles, elytra, high ping (>350ms), and server lag spikes.
+     */
+    public synchronized String checkVelocity(
+        PhysicsConfig cfg,
+        double x, double y, double z,
+        boolean ceilingBlocked,
+        boolean wallBlocked,
+        boolean inLiquid,
+        boolean onClimbable,
+        boolean isGliding,
+        boolean isVehicle,
+        boolean allowFlight,
+        boolean hasLevitation,
+        boolean hasSlowFalling,
+        boolean inSpecialBlock,
+        boolean isBlocking,
+        float pingMs,
+        float serverMspt,
+        long nowMs
+    ) {
+        if (lastVelocityFlagMs > 0L && (nowMs - lastVelocityFlagMs) > 25_000L) {
+            velocityStreak = 0;
+        }
+        if (!pendingVel) {
+            return null;
+        }
+        if (!cfg.enabled || !cfg.velocityEnabled
+            || inLiquid || onClimbable || isGliding || isVehicle || allowFlight
+            || hasLevitation || hasSlowFalling || inSpecialBlock || isBlocking
+            || graceTicks > 0 || serverMspt > cfg.maxMsptGrace || pingMs > 350f || Float.isNaN(pingMs)) {
+            pendingVel = false;
+            return null;
+        }
+
+        double dy = y - velStartY;
+        double projH = (x - velStartX) * velDirX + (z - velStartZ) * velDirZ;
+        if (dy > velBestDy) velBestDy = dy;
+        if (projH > velBestProjH) velBestProjH = projH;
+
+        velRemainingTicks--;
+        if (velRemainingTicks > 0) {
+            return null;
+        }
+        pendingVel = false;
+
+        boolean checkY = velExpY >= cfg.velocityMinExpectedY && !ceilingBlocked && velInitialDy >= -0.25;
+        boolean checkH = velExpH >= cfg.velocityMinExpectedH && !wallBlocked;
+        if (!checkY && !checkH) {
+            return null;
+        }
+
+        double yRatio = checkY ? (velBestDy / velExpY) : 1.0;
+        double hRatio = checkH ? (velBestProjH / velExpH) : 1.0;
+
+        // Clear/decay streak when player actually takes reasonable knockback
+        if ((checkY && yRatio >= 0.45) || (checkH && hRatio >= 0.45)) {
+            velocityStreak = Math.max(0, velocityStreak - 1);
+            return null;
+        }
+
+        boolean yFailed = checkY && yRatio <= cfg.velocityMaxRatio;
+        // Horizontal-only failure only counts for huge blasts (>=0.50 b/t) reduced to <=0.05b in open air
+        boolean hBlastFailed = checkH && velExpH >= 0.50 && velBestProjH <= 0.05;
+        if (yFailed || hBlastFailed) {
+            velocityStreak++;
+            lastVelocityFlagMs = nowMs;
+            if (velocityStreak >= Math.max(1, cfg.velocityStreak) && (nowMs - lastVelocityAlertMs) >= cfg.alertCooldownMs) {
+                int s = velocityStreak;
+                velocityStreak = 0;
+                lastVelocityAlertMs = nowMs;
+                return "VELOCITY (ignored KB, streak=" + s + ", dy=" + round2(velBestDy) + "/" + round2(velExpY)
+                    + "b, h=" + round2(velBestProjH) + "/" + round2(velExpH) + "b)";
+            }
         }
         return null;
     }

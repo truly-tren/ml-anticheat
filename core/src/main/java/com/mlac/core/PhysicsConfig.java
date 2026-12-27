@@ -41,6 +41,13 @@ public final class PhysicsConfig {
     public int noSlowMinUseTicks = 6;
     public int noSlowStreak = 8;
 
+    // Blatant Velocity / Anti-KB check (verifies server-sent knockback/impulse displacement)
+    public boolean velocityEnabled = true;
+    public double velocityMinExpectedH = 0.25;
+    public double velocityMinExpectedY = 0.22;
+    public double velocityMaxRatio = 0.20;
+    public int velocityStreak = 3;
+
     // FastBreak instant check (non-instamine solid blocks only)
     public boolean fastBreakEnabled = true;
     public float minBreakRatio = 0.50f;

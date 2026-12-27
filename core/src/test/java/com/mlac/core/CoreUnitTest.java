@@ -230,4 +230,24 @@ class CoreUnitTest {
         }
         assertTrue(recordedWhileSuppressed, "Expected /mlac record to keep saving windows during suppressed Mace/Spear launches");
     }
+
+    @Test
+    void groundedServerImpulseDoesNotLockMlSuppressionForever() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "GroundedKb", cfg);
+        st.onTeleportOrReset(0, 64, 0, 0, 0, 0);
+
+        for (int t = 1; t <= 64; t++) {
+            st.onMovePacket(0, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            st.flushTick(0, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 10f, 5f, 10);
+        }
+
+        // Repeatedly staying on the ground with serverImpulse=true (e.g. cancelled KB) must NOT activate suppression
+        for (int t = 65; t <= 100; t++) {
+            st.setServerImpulseActive(true, true);
+            assertFalse(st.isMlSuppressed(), "Grounded impulse must not lock ML suppression at tick " + t);
+            st.onMovePacket(0, 64, 0, true, 0, 0, true, true, false, t * 50_000_000L);
+            st.flushTick(0, 64, 0, 0, 0, true, false, false, false, false, false, false, 1.0f, 0f, 10f, 5f, 10);
+        }
+    }
 }

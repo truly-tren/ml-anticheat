@@ -414,9 +414,6 @@ public final class MlAntiCheatFabric implements ModInitializer {
             // MC 26.4.1 authoritative impulse state (Wind Burst, Wind Charge, Spear Lunge, Mace smash)
             boolean serverImpulse = sp.isIgnoringFallDamageFromCurrentImpulse() || sp.isInPostImpulseGraceTime();
             st.setServerImpulseActive(serverImpulse, serverGround);
-            if (serverImpulse && AUTO_BAN_ENGINE != null) {
-                AUTO_BAN_ENGINE.grantPlayerGrace(sp.getUUID(), 2_000L, nowMs);
-            }
             PhysicsState.CheckAction act = st.getPhysics().tick(
                 PHYSICS_CONFIG,
                 sp.getX(), sp.getY(), sp.getZ(),
@@ -464,6 +461,28 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, noSlowAlert, pingMs, mspt);
             }
 
+            // Conservative blatant-only Velocity / Anti-KB check (queries world collision only while a KB packet is pending)
+            if (st.getPhysics().hasPendingVelocity()) {
+                boolean ceilingBlocked = !level.noCollision(sp, sp.getBoundingBox().inflate(0.15, 0.0, 0.15).move(0.0, 0.85, 0.0));
+                double vdx = st.getPhysics().getPendingVelDirX();
+                double vdz = st.getPhysics().getPendingVelDirZ();
+                boolean wallBlocked = (Math.abs(vdx) > 1e-4 || Math.abs(vdz) > 1e-4)
+                    && !level.noCollision(sp, sp.getBoundingBox().move(vdx * 0.65, 0.05, vdz * 0.65));
+                String velAlert = st.getPhysics().checkVelocity(
+                    PHYSICS_CONFIG,
+                    sp.getX(), sp.getY(), sp.getZ(),
+                    ceilingBlocked, wallBlocked,
+                    inLiquid, onClimbable, isGliding, isVehicle,
+                    allowFlight, levitation, slowFalling,
+                    inSpecialBlock || onBounceOrSticky, sp.isBlocking(),
+                    pingMs, mspt, nowMs
+                );
+                if (velAlert != null) {
+                    emitPhysicsAlert(sp.getGameProfile().name(), velAlert, pingMs, mspt);
+                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, velAlert, pingMs, mspt);
+                }
+            }
+
             // Baritone / automated pathing specialist
             double hSpeed = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
             String baritoneAlert = st.getBaritoneDetector().tick(
@@ -477,7 +496,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
             }
 
             // Zero-lag Honeypot ESP / KillAura bait entity (strictly buried & occluded behind solid blocks)
-            boolean skipEspBait = isGliding || isVehicle || serverImpulse || st.isMlSuppressed();
+            boolean skipEspBait = isGliding || isVehicle || (serverImpulse && !serverGround) || st.isMlSuppressed();
             tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt, skipEspBait);
 
             boolean ready = st.flushTick(

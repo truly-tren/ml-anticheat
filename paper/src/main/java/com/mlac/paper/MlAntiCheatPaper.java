@@ -431,23 +431,24 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             if (st != null) {
                                 if (msg instanceof ClientboundAddEntityMotionPacket addMot && addMot.id() == sp.getId()) {
                                     // MC 26.4.1 ServerExplosion impulse (Wind Burst, Wind Charge, TNT, Crystals, Anchors)
-                                    st.onVelocityLaunch(36, 70, 140);
-                                    if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
+                                    Vec3 imp = addMot.impulse();
+                                    st.getPhysics().recordExpectedVelocity(physicsConfig, imp.x, imp.y, imp.z, st.getEffectivePingMs(sp.connection.latency()));
+                                    // Short liftoff suppression only; extends if the player actually becomes airborne (prevents grounded PvP bypass)
+                                    st.onVelocityLaunch(36, 12, 140);
                                 } else if (msg instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
                                     Vec3 m = mot.movement();
-                                    if (m.lengthSqr() >= 0.42 || m.y >= 0.42) {
-                                        st.onVelocityLaunch(32, 70, 120);
-                                        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_000L, System.currentTimeMillis());
+                                    st.getPhysics().recordExpectedVelocity(physicsConfig, m.x, m.y, m.z, st.getEffectivePingMs(sp.connection.latency()));
+                                    if (m.y >= 0.72 || m.lengthSqr() >= 1.5) {
+                                        st.onVelocityLaunch(32, 20, 120);
                                     } else {
-                                        // Normal melee knockback / Mace bounce reset: physics grace only (keep ML active)
-                                        st.getPhysics().grantVelocityGrace(18);
+                                        // Normal/strong melee knockback: physics grace only (never lock ML or AutoBan grace in PvP)
+                                        st.getPhysics().grantVelocityGrace(m.lengthSqr() >= 0.42 || m.y >= 0.42 ? 28 : 18);
                                     }
                                 } else if (msg instanceof ClientboundExplodePacket exp) {
                                     Vec3 c = exp.center();
                                     double r = exp.radius() * 2.0 + 8.0;
                                     if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
-                                        st.onVelocityLaunch(36, 70, 140);
-                                        if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
+                                        st.onVelocityLaunch(36, 12, 140);
                                     }
                                     // Clear & restore any bait veins inside or bordering the blast crater (TNT, beds, anchors, etc.)
                                     var restore = st.getHoneypotTrap().onExplosion(c.x, c.y, c.z, exp.radius());
@@ -643,10 +644,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     st.onAttack(0f, 0f);
                     if (hasLungeSpear(sp) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                         st.markLungeSpearHeld(stabNowMs);
-                        st.onVelocityLaunch(36, 70, 120);
-                        if (autoBanEngine != null) {
-                            autoBanEngine.grantPlayerGrace(sp.getUUID(), 3_500L, stabNowMs);
-                        }
+                        st.onVelocityLaunch(36, 16, 120);
                     }
                 });
             }
@@ -716,9 +714,6 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             // MC 26.4.1 authoritative impulse state (Wind Burst, Wind Charge, Spear Lunge, Mace smash)
             boolean serverImpulse = sp.isIgnoringFallDamageFromCurrentImpulse() || sp.isInPostImpulseGraceTime();
             st.setServerImpulseActive(serverImpulse, serverGround);
-            if (serverImpulse && autoBanEngine != null) {
-                autoBanEngine.grantPlayerGrace(sp.getUUID(), 2_000L, nowMs);
-            }
             PhysicsState.CheckAction act = st.getPhysics().tick(
                 physicsConfig,
                 sp.getX(), sp.getY(), sp.getZ(),
@@ -766,6 +761,28 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, noSlowAlert, pingMs, mspt);
             }
 
+            // Conservative blatant-only Velocity / Anti-KB check (queries world collision only while a KB packet is pending)
+            if (st.getPhysics().hasPendingVelocity()) {
+                boolean ceilingBlocked = !level.noCollision(sp, sp.getBoundingBox().inflate(0.15, 0.0, 0.15).move(0.0, 0.85, 0.0));
+                double vdx = st.getPhysics().getPendingVelDirX();
+                double vdz = st.getPhysics().getPendingVelDirZ();
+                boolean wallBlocked = (Math.abs(vdx) > 1e-4 || Math.abs(vdz) > 1e-4)
+                    && !level.noCollision(sp, sp.getBoundingBox().move(vdx * 0.65, 0.05, vdz * 0.65));
+                String velAlert = st.getPhysics().checkVelocity(
+                    physicsConfig,
+                    sp.getX(), sp.getY(), sp.getZ(),
+                    ceilingBlocked, wallBlocked,
+                    inLiquid, onClimbable, isGliding, isVehicle,
+                    allowFlight, levitation, slowFalling,
+                    inSpecialBlock || onBounceOrSticky, sp.isBlocking(),
+                    pingMs, mspt, nowMs
+                );
+                if (velAlert != null) {
+                    emitPhysicsAlert(sp.getGameProfile().name(), velAlert, pingMs, mspt);
+                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, velAlert, pingMs, mspt);
+                }
+            }
+
             // Baritone / automated pathing specialist
             double hSpeed = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
             String baritoneAlert = st.getBaritoneDetector().tick(
@@ -779,7 +796,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             }
 
             // Zero-lag Honeypot ESP / KillAura bait entity (strictly buried & occluded behind solid blocks)
-            boolean skipEspBait = isGliding || isVehicle || serverImpulse || st.isMlSuppressed();
+            boolean skipEspBait = isGliding || isVehicle || (serverImpulse && !serverGround) || st.isMlSuppressed();
             tickHoneypotEsp(sp, level, st.getHoneypotEspTrap(), nowMs, pingMs, mspt, skipEspBait);
 
             boolean ready = st.flushTick(
@@ -1291,6 +1308,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         pc.noSlowEnabled = getConfig().getBoolean("physics.noslow-enabled", pc.noSlowEnabled);
         pc.noSlowMinUseTicks = getConfig().getInt("physics.noslow-min-use-ticks", pc.noSlowMinUseTicks);
         pc.noSlowStreak = getConfig().getInt("physics.noslow-streak", pc.noSlowStreak);
+        pc.velocityEnabled = getConfig().getBoolean("physics.velocity-enabled", pc.velocityEnabled);
+        pc.velocityMinExpectedH = getConfig().getDouble("physics.velocity-min-expected-h", pc.velocityMinExpectedH);
+        pc.velocityMinExpectedY = getConfig().getDouble("physics.velocity-min-expected-y", pc.velocityMinExpectedY);
+        pc.velocityMaxRatio = getConfig().getDouble("physics.velocity-max-ratio", pc.velocityMaxRatio);
+        pc.velocityStreak = getConfig().getInt("physics.velocity-streak", pc.velocityStreak);
         pc.fastBreakEnabled = getConfig().getBoolean("physics.fastbreak-enabled", pc.fastBreakEnabled);
         pc.minBreakRatio = (float) getConfig().getDouble("physics.min-break-ratio", pc.minBreakRatio);
         pc.minExpectedBreakTicks = (float) getConfig().getDouble("physics.min-expected-break-ticks", pc.minExpectedBreakTicks);

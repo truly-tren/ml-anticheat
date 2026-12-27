@@ -485,7 +485,7 @@ public final class PlayerTelemetryState {
      * Wind Charge, Spear Lunge, and Mace smash combos never expire grace mid-air.
      */
     public synchronized void setServerImpulseActive(boolean active, boolean serverGround) {
-        if (active) {
+        if (active && !serverGround) {
             mlVelocitySuppressTicks = Math.max(mlVelocitySuppressTicks, 70);
             mlAirborneSuppressCapTicks = Math.max(mlAirborneSuppressCapTicks, 120);
             ticksSinceEval = 0;
@@ -502,7 +502,7 @@ public final class PlayerTelemetryState {
         } else if (mlAirborneSuppressCapTicks > 0) {
             mlAirborneSuppressCapTicks = Math.max(0, mlAirborneSuppressCapTicks - 4);
         }
-        physics.extendLaunchGraceWhileAirborne(serverGround, active);
+        physics.extendLaunchGraceWhileAirborne(serverGround, active && !serverGround);
     }
 
     public synchronized void markLungeSpearHeld(long nowMs) {

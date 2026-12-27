@@ -191,10 +191,7 @@ public abstract class ServerGamePacketListenerImplMixin {
             st.onAttack(0f, 0f);
             if (mlac$hasLungeSpear(player) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                 st.markLungeSpearHeld(stabNowMs);
-                st.onVelocityLaunch(36, 70, 120);
-                if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 3_500L, stabNowMs);
-                }
+                st.onVelocityLaunch(36, 16, 120);
             }
         }
     }

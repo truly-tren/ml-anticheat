@@ -67,36 +67,29 @@ public abstract class ServerCommonPacketListenerImplMixin {
             // MC 26.4.1 ServerExplosion impulse (Wind Burst, Wind Charge, TNT, Crystals, Anchors)
             PlayerTelemetryState st = engine.get(sp.getUUID());
             if (st != null) {
-                st.onVelocityLaunch(36, 70, 140);
-            }
-            if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
+                Vec3 imp = addMot.impulse();
+                st.getPhysics().recordExpectedVelocity(MlAntiCheatFabric.getPhysicsConfig(), imp.x, imp.y, imp.z, st.getEffectivePingMs(sp.connection.latency()));
+                // Short liftoff suppression only; extends if the player actually becomes airborne (prevents grounded PvP bypass)
+                st.onVelocityLaunch(36, 12, 140);
             }
         } else if (packet instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
             PlayerTelemetryState st = engine.get(sp.getUUID());
             Vec3 m = mot.movement();
-            if (m.lengthSqr() >= 0.42 || m.y >= 0.42) {
-                if (st != null) {
-                    st.onVelocityLaunch(32, 70, 120);
+            if (st != null) {
+                st.getPhysics().recordExpectedVelocity(MlAntiCheatFabric.getPhysicsConfig(), m.x, m.y, m.z, st.getEffectivePingMs(sp.connection.latency()));
+                if (m.y >= 0.72 || m.lengthSqr() >= 1.5) {
+                    st.onVelocityLaunch(32, 20, 120);
+                } else {
+                    // Normal/strong melee knockback: physics grace only (never lock ML or AutoBan grace in PvP)
+                    st.getPhysics().grantVelocityGrace(m.lengthSqr() >= 0.42 || m.y >= 0.42 ? 28 : 18);
                 }
-                if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_000L, System.currentTimeMillis());
-                }
-            } else if (st != null) {
-                // Normal melee knockback / Mace bounce reset: physics grace only (keep ML active)
-                st.getPhysics().grantVelocityGrace(18);
             }
         } else if (packet instanceof ClientboundExplodePacket exp) {
             Vec3 c = exp.center();
             double r = exp.radius() * 2.0 + 8.0;
             PlayerTelemetryState st = engine.get(sp.getUUID());
-            if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r) {
-                if (st != null) {
-                    st.onVelocityLaunch(36, 70, 140);
-                }
-                if (MlAntiCheatFabric.getAutoBanEngine() != null) {
-                    MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(sp.getUUID(), 3_500L, System.currentTimeMillis());
-                }
+            if (sp.distanceToSqr(c.x, c.y, c.z) <= r * r && st != null) {
+                st.onVelocityLaunch(36, 12, 140);
             }
             // Clear & restore any bait veins inside or bordering the blast crater (TNT, beds, anchors, etc.)
             if (st != null) {

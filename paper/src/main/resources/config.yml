@@ -58,6 +58,12 @@ physics:
   noslow-enabled: true
   noslow-min-use-ticks: 6
   noslow-streak: 8
+  # Blatant Velocity / Anti-KB check (verifies server-sent knockback/impulse displacement)
+  velocity-enabled: true
+  velocity-min-expected-h: 0.25
+  velocity-min-expected-y: 0.22
+  velocity-max-ratio: 0.20
+  velocity-streak: 3
   # FastBreak instant check (non-instamine solid blocks only)
   fastbreak-enabled: true
   min-break-ratio: 0.50

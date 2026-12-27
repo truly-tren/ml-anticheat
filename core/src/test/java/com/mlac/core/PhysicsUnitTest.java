@@ -328,4 +328,86 @@ class PhysicsUnitTest {
         assertNotNull(alert);
         assertTrue(alert.startsWith("NOSLOW ("));
     }
+
+    @Test
+    void velocityCheckCatchesBlatantAntiKbAndExemptsLegitAndObstacles() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        long t = 100_000L;
+
+        // 1. Blatant 0% KB on 3 consecutive hits flags VELOCITY
+        PhysicsState hacker = new PhysicsState();
+        hacker.reset(0, 64, 0, 0);
+        String alert = null;
+        for (int hit = 0; hit < 3; hit++) {
+            hacker.recordExpectedVelocity(cfg, 0.35, 0.38, 0.0, 20f);
+            for (int tick = 0; tick < 12; tick++) {
+                String res = hacker.checkVelocity(
+                    cfg, 0, 64, 0,
+                    false, false, false, false, false, false, false, false, false, false, false,
+                    20f, 8f, t + hit * 1000L + tick * 50L
+                );
+                if (res != null) alert = res;
+            }
+        }
+        assertNotNull(alert, "Expected VELOCITY alert after 3 blatant ignored knockback hits");
+        assertTrue(alert.startsWith("VELOCITY ("));
+
+        // 2. Legit 100% KB (or reduced 50% KB) never flags
+        PhysicsState legit = new PhysicsState();
+        legit.reset(0, 64, 0, 0);
+        for (int hit = 0; hit < 5; hit++) {
+            legit.recordExpectedVelocity(cfg, 0.35, 0.38, 0.0, 60f);
+            for (int tick = 0; tick < 12; tick++) {
+                double dx = Math.min(0.25, tick * 0.08);
+                double dy = tick == 1 ? 0.22 : (tick == 2 ? 0.30 : 0.0);
+                assertNull(legit.checkVelocity(
+                    cfg, dx, 64.0 + dy, 0,
+                    false, false, false, false, false, false, false, false, false, false, false,
+                    60f, 8f, t + hit * 1000L + tick * 50L
+                ));
+            }
+        }
+
+        // 3. Ceiling-blocked, shield-blocking, special block (cobweb), high ping (>350ms), and server lag never flag
+        PhysicsState exempt = new PhysicsState();
+        exempt.reset(0, 64, 0, 0);
+        boolean[][] flags = {
+            // ceiling, wall, liquid, special, blocking, highPing, highMspt
+            {true, false, false, false, false, false, false},
+            {false, false, true, false, false, false, false},
+            {false, false, false, true, false, false, false},
+            {false, false, false, false, true, false, false},
+            {false, false, false, false, false, true, false},
+            {false, false, false, false, false, false, true},
+        };
+        for (int i = 0; i < flags.length; i++) {
+            boolean[] f = flags[i];
+            exempt.recordExpectedVelocity(cfg, 0.0, 0.40, 0.0, f[5] ? 400f : 20f);
+            for (int tick = 0; tick < 14; tick++) {
+                assertNull(exempt.checkVelocity(
+                    cfg, 0, 64, 0,
+                    f[0], f[1], f[2], false, false, false, false, false, false, f[3], f[4],
+                    f[5] ? 400f : 20f, f[6] ? 90f : 8f, t + i * 1000L + tick * 50L
+                ));
+            }
+        }
+
+        // 4. Blatant horizontal-only blast cancellation (>=0.50 b/t -> <=0.05b in open air) flags after 3 blasts
+        PhysicsState hHack = new PhysicsState();
+        hHack.reset(0, 64, 0, 0);
+        String hAlert = null;
+        for (int hit = 0; hit < 3; hit++) {
+            hHack.recordExpectedVelocity(cfg, 0.65, 0.0, 0.0, 20f);
+            for (int tick = 0; tick < 12; tick++) {
+                String res = hHack.checkVelocity(
+                    cfg, 0.01, 64, 0,
+                    false, false, false, false, false, false, false, false, false, false, false,
+                    20f, 8f, t + hit * 1000L + tick * 50L
+                );
+                if (res != null) hAlert = res;
+            }
+        }
+        assertNotNull(hAlert, "Expected VELOCITY alert on 3 ignored horizontal blasts");
+        assertTrue(hAlert.startsWith("VELOCITY ("));
+    }
 }
