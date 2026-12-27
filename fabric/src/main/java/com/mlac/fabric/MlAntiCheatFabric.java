@@ -324,9 +324,10 @@ public final class MlAntiCheatFabric implements ModInitializer {
                         AutoBanEngine.StatusSnapshot ab = AUTO_BAN_ENGINE.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
-                            s.backend(), s.trackedPlayers(), s.inferencesRun(), s.droppedWindows(),
-                            s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.queueDepth(),
+                            "[MLAC] backend=%s players=%d inferences=%d coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
+                            s.backend(), s.trackedPlayers(), s.inferencesRun(), s.coalescedWindows(), s.droppedWindows(),
+                            s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.maxWaitMicros() / 1000.0,
+                            s.queueDepth(), s.peakQueueDepth(),
                             mspt, ANTI_ESP != null ? ANTI_ESP.totalHiddenPairs() : 0,
                             CONFIG.isPunishEnabled() ? CONFIG.punishmentAction : "ALERT-ONLY",
                             ab.enabled() ? ab.mode() : "OFF",

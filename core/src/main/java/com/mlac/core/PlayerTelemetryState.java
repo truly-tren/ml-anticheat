@@ -13,6 +13,8 @@ public final class PlayerTelemetryState {
     private int writeRow = 0;
     private int filledRows = 0;
     private int ticksSinceEval = 0;
+    private int initialEvalOffset = 0;
+    private volatile boolean removed = false;
     private long serverTickCounter = 0;
 
     // Previous kinematic state
@@ -86,6 +88,20 @@ public final class PlayerTelemetryState {
         this.playerId = playerId;
         this.playerName = playerName;
         this.scorer = new WindowScorer(config);
+        int stride = Math.max(1, config != null ? config.inferenceStride : FeatureSchema.DEFAULT_STRIDE);
+        this.initialEvalOffset = Math.floorMod(playerId.hashCode(), stride);
+    }
+
+    public int getInitialEvalOffset() {
+        return initialEvalOffset;
+    }
+
+    public boolean isRemoved() {
+        return removed;
+    }
+
+    public void markRemoved() {
+        this.removed = true;
     }
 
     public synchronized void onMovePacket(
@@ -386,9 +402,15 @@ public final class PlayerTelemetryState {
         if (suppressed) {
             return false;
         }
-        if (filledRows >= FeatureSchema.WINDOW_SIZE && ticksSinceEval >= Math.max(1, evalStride)) {
-            ticksSinceEval = 0;
-            return true;
+        if (filledRows >= FeatureSchema.WINDOW_SIZE) {
+            if (initialEvalOffset > 0) {
+                initialEvalOffset--;
+                return false;
+            }
+            if (ticksSinceEval >= Math.max(1, evalStride)) {
+                ticksSinceEval = 0;
+                return true;
+            }
         }
         return false;
     }
@@ -399,9 +421,15 @@ public final class PlayerTelemetryState {
      */
     public synchronized boolean shouldRecordSuppressedWindow(int evalStride) {
         if (recordLabel == null || !isMlSuppressed()) return false;
-        if (filledRows >= FeatureSchema.WINDOW_SIZE && ticksSinceEval >= Math.max(1, evalStride)) {
-            ticksSinceEval = 0;
-            return true;
+        if (filledRows >= FeatureSchema.WINDOW_SIZE) {
+            if (initialEvalOffset > 0) {
+                initialEvalOffset--;
+                return false;
+            }
+            if (ticksSinceEval >= Math.max(1, evalStride)) {
+                ticksSinceEval = 0;
+                return true;
+            }
         }
         return false;
     }

@@ -4,7 +4,7 @@
 
 inference-stride: 10
 inference-threads: 2
-queue-capacity: 512
+queue-capacity: 1024
 
 thresholds:
   alert-window-prob: 0.85

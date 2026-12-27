@@ -328,9 +328,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         AutoBanEngine.StatusSnapshot ab = autoBanEngine.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d dropped=%d alerts=%d recorded=%d avg=%.1fus queue=%d mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
-                            s.backend(), s.trackedPlayers(), s.inferencesRun(), s.droppedWindows(),
-                            s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.queueDepth(),
+                            "[MLAC] backend=%s players=%d inferences=%d coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
+                            s.backend(), s.trackedPlayers(), s.inferencesRun(), s.coalescedWindows(), s.droppedWindows(),
+                            s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.maxWaitMicros() / 1000.0,
+                            s.queueDepth(), s.peakQueueDepth(),
                             mspt, antiEsp.totalHiddenPairs(),
                             scoringConfig.isPunishEnabled() ? scoringConfig.punishmentAction : "ALERT-ONLY",
                             ab.enabled() ? ab.mode() : "OFF",
@@ -876,6 +877,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     var bucket = worldGrid.get(ckey);
                     if (bucket == null) continue;
                     for (Player target : bucket) {
+                        if (rayBudget <= 0) break;
                         if (viewer.equals(target)) continue;
                         ServerPlayer tsp = ((CraftPlayer) target).getHandle();
                         double distSq = vsp.distanceToSqr(tsp);

@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -19,9 +21,26 @@ import java.util.function.Consumer;
 
 /**
  * Shared async ML anti-cheat coordinator.
- * Guarantees ZERO main-thread TPS drop via a bounded worker queue that drops windows under extreme load.
+ *
+ * Uses per-player latest-window coalescing over a bounded deduplicated FIFO queue:
+ * - Each player occupies at most ONE pending queue slot (strictly bounded, fair round-robin).
+ * - If a newer immutable snapshot arrives while a player is still queued, it replaces the stale
+ *   snapshot in place (keeping FIFO turn and counting a coalesced window, never mutating any
+ *   snapshot currently read by a worker thread).
+ * - Missing/coalesced/dropped inference is strictly missing evidence (never updates WindowScorer).
+ * - /mlac record writes run on a separate bounded executor so coalescing never drops training data.
  */
 public final class AsyncAntiCheatEngine implements AutoCloseable {
+    private record PendingSnapshot(
+        UUID playerId,
+        String playerName,
+        PlayerTelemetryState state,
+        float[] window,
+        float pingMs,
+        float serverMspt,
+        long submittedNs
+    ) {}
+
     private final InferenceEngine inferenceEngine;
     private volatile ScoringConfig config;
     private final Path dataDir;
@@ -30,13 +49,27 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     private final Consumer<AlertEvent> punishCallback;
 
     private final ConcurrentHashMap<UUID, PlayerTelemetryState> players = new ConcurrentHashMap<>();
-    private final ThreadPoolExecutor executor;
+
+    // Per-player coalescing FIFO queue (guarded strictly by queueLock for O(1) nanosecond swaps)
+    private final Object queueLock = new Object();
+    private final int queueCapacity;
+    private final ArrayDeque<UUID> pendingOrder = new ArrayDeque<>();
+    private final HashMap<UUID, PendingSnapshot> pendingByPlayer = new HashMap<>();
+    private final Thread[] workers;
+    private volatile boolean closing = false;
+    private int peakQueueDepth = 0;
+
+    // Separate executor for /mlac record so coalescing never drops training samples
+    private final ThreadPoolExecutor recordExecutor;
+
     private final Object recordLock = new Object();
     private final Gson gson = new Gson();
 
     private final AtomicLong inferencesRun = new AtomicLong();
     private final AtomicLong droppedWindows = new AtomicLong();
+    private final AtomicLong coalescedWindows = new AtomicLong();
     private final AtomicLong totalInferenceNanos = new AtomicLong();
+    private final AtomicLong maxWaitNanos = new AtomicLong();
     private final AtomicLong totalAlerts = new AtomicLong();
     private final AtomicLong recordedWindows = new AtomicLong();
 
@@ -56,19 +89,94 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
         this.punishCallback = punishCallback;
 
         int threads = Math.max(1, config.inferenceThreads);
-        int cap = Math.max(64, config.queueCapacity);
-        this.executor = new ThreadPoolExecutor(
-            threads, threads,
+        this.queueCapacity = Math.max(1, config.queueCapacity);
+
+        this.recordExecutor = new ThreadPoolExecutor(
+            1, 1,
             60L, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(cap),
+            new ArrayBlockingQueue<>(1024),
             r -> {
-                Thread t = new Thread(r, "MLAC-Inference");
+                Thread t = new Thread(r, "MLAC-Recorder");
                 t.setDaemon(true);
-                t.setPriority(Thread.NORM_PRIORITY - 1);
+                t.setPriority(Thread.NORM_PRIORITY - 2);
                 return t;
             },
-            (r, exec) -> droppedWindows.incrementAndGet()
+            (r, exec) -> { /* Never block server thread on extreme disk stall */ }
         );
+
+        this.workers = new Thread[threads];
+        for (int i = 0; i < threads; i++) {
+            Thread t = new Thread(this::workerLoop, "MLAC-Inference-" + i);
+            t.setDaemon(true);
+            t.setPriority(Thread.NORM_PRIORITY - 1);
+            t.start();
+            this.workers[i] = t;
+        }
+    }
+
+    private void workerLoop() {
+        while (true) {
+            PendingSnapshot snap;
+            synchronized (queueLock) {
+                while (pendingOrder.isEmpty() && !closing) {
+                    try {
+                        queueLock.wait();
+                    } catch (InterruptedException e) {
+                        if (closing) return;
+                    }
+                }
+                if (closing && pendingOrder.isEmpty()) {
+                    return;
+                }
+                UUID uid = pendingOrder.pollFirst();
+                snap = pendingByPlayer.remove(uid);
+                if (snap == null) {
+                    continue;
+                }
+            }
+
+            if (snap.state().isRemoved()) {
+                continue;
+            }
+
+            long waitNs = Math.max(0L, System.nanoTime() - snap.submittedNs());
+            maxWaitNanos.accumulateAndGet(waitNs, Math::max);
+
+            long start = System.nanoTime();
+            float prob;
+            try {
+                prob = inferenceEngine.predict(snap.window());
+            } catch (Throwable t) {
+                logger.accept("Inference error for " + snap.playerName() + ": " + t.getMessage());
+                continue;
+            }
+            long elapsed = System.nanoTime() - start;
+            inferencesRun.incrementAndGet();
+            totalInferenceNanos.addAndGet(elapsed);
+
+            if (snap.state().isRemoved()) {
+                continue;
+            }
+
+            WindowScorer.ScoreResult res = snap.state().getScorer().update(
+                prob, snap.pingMs(), snap.serverMspt(), System.currentTimeMillis()
+            );
+            if (res.shouldAlert() || res.shouldPunish()) {
+                String category = classifyCategory(snap.window());
+                AlertEvent ev = new AlertEvent(
+                    snap.playerId(), snap.playerName(),
+                    res.windowProb(), res.aggScore(), res.buffer(),
+                    snap.pingMs(), snap.serverMspt(), category, System.currentTimeMillis()
+                );
+                if (res.shouldAlert()) {
+                    totalAlerts.incrementAndGet();
+                    alertCallback.accept(ev);
+                }
+                if (res.shouldPunish()) {
+                    punishCallback.accept(ev);
+                }
+            }
+        }
     }
 
     public PlayerTelemetryState getOrCreate(UUID id, String name) {
@@ -82,7 +190,15 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     }
 
     public void remove(UUID id) {
-        players.remove(id);
+        PlayerTelemetryState st = players.remove(id);
+        if (st != null) {
+            st.markRemoved();
+        }
+        synchronized (queueLock) {
+            if (pendingByPlayer.remove(id) != null) {
+                pendingOrder.remove(id);
+            }
+        }
     }
 
     public ScoringConfig getConfig() {
@@ -94,48 +210,43 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     }
 
     /**
-     * Submits a copied 64-tick window snapshot for off-thread inference (and optional JSONL recording).
-     * Never blocks the main server thread.
+     * Submits an immutable 64-tick window snapshot for off-thread inference (and optional JSONL recording).
+     * Never blocks the main server thread. Coalesces pending snapshots per player in place while
+     * preserving FIFO fairness.
      */
     public void submitWindow(PlayerTelemetryState state, float[] window, float pingMs, float serverMspt) {
+        if (state == null || state.isRemoved()) return;
+
         String label = state.getRecordLabel();
-        String sessionId = state.getRecordSessionId();
         UUID id = state.getPlayerId();
         String name = state.getPlayerName();
+        if (label != null && dataDir != null) {
+            String sessionId = state.getRecordSessionId();
+            recordExecutor.execute(() -> writeRecordedWindow(label, name, id.toString(), sessionId, pingMs, serverMspt, window));
+        }
 
-        executor.execute(() -> {
-            if (label != null && dataDir != null) {
-                writeRecordedWindow(label, name, id.toString(), sessionId, pingMs, serverMspt, window);
-            }
-            long start = System.nanoTime();
-            float prob;
-            try {
-                prob = inferenceEngine.predict(window);
-            } catch (Throwable t) {
-                logger.accept("Inference error for " + name + ": " + t.getMessage());
+        PendingSnapshot snap = new PendingSnapshot(id, name, state, window, pingMs, serverMspt, System.nanoTime());
+        synchronized (queueLock) {
+            if (closing || state.isRemoved()) return;
+            // Coalesce in place FIRST so already-queued players refresh even at 100% queue capacity
+            PendingSnapshot prev = pendingByPlayer.get(id);
+            if (prev != null) {
+                pendingByPlayer.put(id, snap);
+                coalescedWindows.incrementAndGet();
                 return;
             }
-            long elapsed = System.nanoTime() - start;
-            inferencesRun.incrementAndGet();
-            totalInferenceNanos.addAndGet(elapsed);
-
-            WindowScorer.ScoreResult res = state.getScorer().update(prob, pingMs, serverMspt, System.currentTimeMillis());
-            if (res.shouldAlert() || res.shouldPunish()) {
-                String category = classifyCategory(window);
-                AlertEvent ev = new AlertEvent(
-                    id, name,
-                    res.windowProb(), res.aggScore(), res.buffer(),
-                    pingMs, serverMspt, category, System.currentTimeMillis()
-                );
-                if (res.shouldAlert()) {
-                    totalAlerts.incrementAndGet();
-                    alertCallback.accept(ev);
-                }
-                if (res.shouldPunish()) {
-                    punishCallback.accept(ev);
-                }
+            if (pendingByPlayer.size() >= queueCapacity) {
+                droppedWindows.incrementAndGet();
+                return;
             }
-        });
+            pendingByPlayer.put(id, snap);
+            pendingOrder.addLast(id);
+            int sz = pendingByPlayer.size();
+            if (sz > peakQueueDepth) {
+                peakQueueDepth = sz;
+            }
+            queueLock.notify();
+        }
     }
 
     /**
@@ -143,12 +254,13 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
      * Used during /mlac record while ML evaluation is suppressed by verified launches.
      */
     public void submitRecordOnly(PlayerTelemetryState state, float[] window, float pingMs, float serverMspt) {
+        if (state == null || state.isRemoved()) return;
         String label = state.getRecordLabel();
         if (label == null || dataDir == null) return;
         String sessionId = state.getRecordSessionId();
         String playerId = state.getPlayerId().toString();
         String name = state.getPlayerName();
-        executor.execute(() -> writeRecordedWindow(label, name, playerId, sessionId, pingMs, serverMspt, window));
+        recordExecutor.execute(() -> writeRecordedWindow(label, name, playerId, sessionId, pingMs, serverMspt, window));
     }
 
     private void writeRecordedWindow(String label, String playerName, String playerId, String sessionId, float pingMs, float serverMspt, float[] window) {
@@ -225,27 +337,54 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     public StatusSnapshot status() {
         long runs = inferencesRun.get();
         double avgMicros = runs > 0 ? (totalInferenceNanos.get() / 1000.0) / runs : 0.0;
+        double maxWaitMicros = maxWaitNanos.get() / 1000.0;
+        int qDepth;
+        int peakQ;
+        synchronized (queueLock) {
+            qDepth = pendingByPlayer.size();
+            peakQ = peakQueueDepth;
+        }
         return new StatusSnapshot(
             inferenceEngine.backendName(),
             players.size(),
             runs,
             droppedWindows.get(),
+            coalescedWindows.get(),
             totalAlerts.get(),
             recordedWindows.get(),
             avgMicros,
-            executor.getQueue().size()
+            maxWaitMicros,
+            qDepth,
+            peakQ
         );
     }
 
     @Override
     public void close() {
-        executor.shutdown();
+        synchronized (queueLock) {
+            closing = true;
+            queueLock.notifyAll();
+        }
+        long deadline = System.currentTimeMillis() + 3_000L;
+        for (Thread w : workers) {
+            long rem = Math.max(0L, deadline - System.currentTimeMillis());
+            try {
+                w.join(rem);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            if (w.isAlive()) {
+                w.interrupt();
+            }
+        }
+        recordExecutor.shutdown();
         try {
-            if (!executor.awaitTermination(3, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
+            if (!recordExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                recordExecutor.shutdownNow();
             }
         } catch (InterruptedException e) {
-            executor.shutdownNow();
+            recordExecutor.shutdownNow();
             Thread.currentThread().interrupt();
         }
         inferenceEngine.close();
@@ -256,9 +395,12 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
         int trackedPlayers,
         long inferencesRun,
         long droppedWindows,
+        long coalescedWindows,
         long totalAlerts,
         long recordedWindows,
         double avgInferenceMicros,
-        int queueDepth
+        double maxWaitMicros,
+        int queueDepth,
+        int peakQueueDepth
     ) {}
 }
