@@ -77,12 +77,17 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.block.Block;
 import org.bukkit.craftbukkit.CraftServer;
+import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -1188,6 +1193,57 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             st.getScorer().reset();
         }
         if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(event.getPlayer().getUniqueId(), 3_000L, System.currentTimeMillis());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        handleWorldExplosion(event.getLocation(), event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        handleWorldExplosion(event.getBlock().getLocation().add(0.5, 0.5, 0.5), event.blockList());
+    }
+
+    private void handleWorldExplosion(Location loc, java.util.List<Block> blocks) {
+        if (loc == null || loc.getWorld() == null) return;
+        ServerLevel level = ((CraftWorld) loc.getWorld()).getHandle();
+        double cx = loc.getX(), cy = loc.getY(), cz = loc.getZ();
+        double maxDistSq = 16.0; // min radius 4.0
+        for (Block b : blocks) {
+            double dx = b.getX() + 0.5 - cx;
+            double dy = b.getY() + 0.5 - cy;
+            double dz = b.getZ() + 0.5 - cz;
+            double dSq = dx * dx + dy * dy + dz * dz;
+            if (dSq > maxDistSq) maxDistSq = dSq;
+        }
+        float radius = (float) Math.sqrt(maxDistSq);
+
+        // Immediately mark matching bait veins cleared for ALL players in this world (even >64b away!)
+        java.util.List<java.util.AbstractMap.SimpleEntry<ServerPlayer, java.util.List<int[]>>> pending = null;
+        for (ServerPlayer sp : level.players()) {
+            PlayerTelemetryState st = engine.get(sp.getUUID());
+            if (st == null) continue;
+            java.util.List<int[]> restore = st.getHoneypotTrap().onExplosion(cx, cy, cz, radius);
+            if (!restore.isEmpty()) {
+                if (pending == null) pending = new java.util.ArrayList<>(4);
+                pending.add(new java.util.AbstractMap.SimpleEntry<>(sp, restore));
+            }
+        }
+        if (pending == null) return;
+        final var toRestore = pending;
+        // Send real post-blast block states on the next tick so clients see exact air/stone/netherrack
+        Bukkit.getScheduler().runTask(this, () -> {
+            for (var entry : toRestore) {
+                ServerPlayer sp = entry.getKey();
+                if (sp.hasDisconnected()) continue;
+                ServerLevel lvl = sp.level();
+                for (int[] rp : entry.getValue()) {
+                    BlockPos restorePos = new BlockPos(rp[0], rp[1], rp[2]);
+                    sp.connection.send(new ClientboundBlockUpdatePacket(restorePos, lvl.getBlockState(restorePos)));
+                }
+            }
+        });
     }
 
     private ScoringConfig loadConfig() {
