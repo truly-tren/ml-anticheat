@@ -38,6 +38,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -232,6 +233,22 @@ public abstract class ServerGamePacketListenerImplMixin {
         if (MlAntiCheatFabric.getAutoBanEngine() != null) {
             MlAntiCheatFabric.getAutoBanEngine().grantPlayerGrace(player.getUUID(), 2_000L, System.currentTimeMillis());
         }
+    }
+
+    /**
+     * Hotfix for vanilla MC 26.3/26.4 log spam: keep the real support-block resync
+     * intact while silencing the noisy "standing on air - force-sending blocks below" INFO line.
+     */
+    @Redirect(
+        method = "forceSendPlayerSupportBlocks",
+        at = @At(
+            value = "INVOKE",
+            target = "Lorg/slf4j/Logger;info(Ljava/lang/String;Ljava/lang/Object;)V"
+        ),
+        require = 0
+    )
+    private void mlac$silenceStandingOnAirLog(org.slf4j.Logger logger, String message, Object playerName) {
+        // Intentionally silenced; block resync itself still runs normally.
     }
 
     private static float mlac$allowedBaseReach(ServerPlayer sp) {

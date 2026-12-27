@@ -102,12 +102,14 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private AutoBanConfig autoBanConfig;
     private AutoBanEngine autoBanEngine;
     private AntiEspState antiEsp;
+    private org.apache.logging.log4j.core.Filter standingOnAirLogFilter;
     private int antiEspTickCounter = 0;
     private final Set<UUID> alertSubscribers = ConcurrentHashMap.newKeySet();
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        installStandingOnAirLogFilter();
         this.scoringConfig = loadConfig();
         this.physicsConfig = loadPhysicsConfig();
         this.autoBanConfig = loadAutoBanConfig();
@@ -336,6 +338,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         try {
             ChannelInitializeListenerHolder.removeListener(LISTENER_KEY);
         } catch (Throwable ignored) {}
+        removeStandingOnAirLogFilter();
         for (Player p : Bukkit.getOnlinePlayers()) {
             try {
                 Channel ch = ((CraftPlayer) p).getHandle().connection.connection.channel;
@@ -1211,6 +1214,37 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         ab.waveMaxDelayMs = getConfig().getLong("auto-ban.wave-max-delay-ms", ab.waveMaxDelayMs);
         ab.banMessage = getConfig().getString("auto-ban.ban-message", ab.banMessage);
         return ab;
+    }
+
+    private void installStandingOnAirLogFilter() {
+        try {
+            var root = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager.getRootLogger();
+            this.standingOnAirLogFilter = new org.apache.logging.log4j.core.filter.AbstractFilter() {
+                @Override
+                public Result filter(org.apache.logging.log4j.core.LogEvent event) {
+                    var msg = event != null ? event.getMessage() : null;
+                    if (msg != null) {
+                        String text = msg.getFormattedMessage();
+                        if (text != null && text.contains("standing on air - force-sending blocks below")) {
+                            return Result.DENY;
+                        }
+                    }
+                    return Result.NEUTRAL;
+                }
+            };
+            root.addFilter(this.standingOnAirLogFilter);
+        } catch (Throwable ignored) {
+            // Non-Log4j environment: safely skip optional log-spam filter
+        }
+    }
+
+    private void removeStandingOnAirLogFilter() {
+        if (this.standingOnAirLogFilter == null) return;
+        try {
+            var root = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager.getRootLogger();
+            root.get().removeFilter(this.standingOnAirLogFilter);
+        } catch (Throwable ignored) {}
+        this.standingOnAirLogFilter = null;
     }
 
     private void reloadAllConfigs() {
