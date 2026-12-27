@@ -59,10 +59,10 @@ From the repository root:
 # Run core unit tests (including ONNX vs PureJava parity check)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.7.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.8.jar
 gradle :paper:build
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.7.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.8.jar
 gradle :fabric:build
 ```
 
@@ -104,7 +104,7 @@ python train.py --data dataset.npz \
 
 `trainer/dataset.npz` (12,971 windows, shape `[12971, 64, 34]`, `float32`: 8,049 legit / 4,922 cheat) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` (1,049 windows: test harness + real Wind Burst, Spear Lunge, Mace Elytra PvP, and vanilla Elytra glide gameplay) and `trainer/live_recordings/cheat.jsonl` (422 windows: test harness + real Meteor ElytraFly recordings).
 
-`train.py` uses a leak-free stratified split with ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.8.7` held-out test set (`n=1,959`), the model achieves `ROC-AUC = 0.999997`, `P = 1.00000`, `R = 0.99733`, and `FPR = 0.0000% (0/1211)` at threshold `0.85` (PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
+`train.py` uses a blocked temporal split with a 7-window purge gap (0 shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.8.8` held-out test set (`n=1,991`), the model achieves `ROC-AUC = 0.999829`, `P = 0.99593`, `R = 0.97606`, and `FPR = 0.2421% (3/1239)` at threshold `0.85` (live-only purged subset `n=257`: `FPR = 0.0000% (0/188)`, `R = 0.79710 (55/69)`; PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
 
 ## License
 
