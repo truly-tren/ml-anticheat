@@ -8,10 +8,10 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 
 | Module | Description |
 | --- | --- |
-| `core/` | Shared 64-tick × 34-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), deterministic `PhysicsState`, `BaritoneDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
+| `core/` | Shared 64-tick × 34-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
 | `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS and a read-only Netty `ChannelInitializeListenerHolder` packet tap. Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
 | `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`) and jar-in-jar bundled `core` + ONNX Runtime. |
-| `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), prebuilt dataset (`dataset.npz`), synthetic/bot live telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
+| `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), prebuilt dataset (`dataset.npz`), live + test-harness telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
 
 ## Features
 
@@ -20,16 +20,18 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - Bounded off-thread executor queue drops windows under extreme load instead of stalling the server thread.
   - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
   - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
+  - Suppresses ML evaluation during server-verified firework rocket boosts (`onFireworkBoost`) and capped airborne velocity launches (`onVelocityLaunch` / `setServerImpulseActive`) until the 64-tick window clears post-landing, while keeping normal melee knockback active against combat cheats.
 - **Deterministic Physics Layer (`PhysicsState`):**
   - NoFall verification against real server block collisions (optional real fall damage enforcement).
-  - Fly / Hover / Ascend detection with optional safe-ground setback.
-  - Airborne horizontal Speed, packet Timer rate, combat Reach, and FastBreak checks.
-  - Velocity grace exemptions for explosions, wind charges, and server teleports.
+  - Fly / Hover / Ascend detection with gravity-aware ascend checks (`dy >= prevDy - 0.02`), extended post-glide tail grace (`30t`) for `Elytra → Mace` arcs, and optional safe-ground setback.
+  - Firework-aware `ElytraFly` check catching sustained dead-flat hover (`|dy| < 0.015`) and zero-acceleration locked climbs while exempting firework boosts, Riptide, water, vehicles, and lag.
+  - Airborne horizontal Speed, packet Timer rate, FastBreak, and combat Reach checks (respects Spear `DataComponents.ATTACK_RANGE` / `ENTITY_INTERACTION_RANGE`, active launch margins, and a 3D speed margin for fast Mace dives while keeping flat-ground combat strictly at `4.10b`).
+  - MC 26.4.1 velocity/impulse tracking via `ClientboundAddEntityMotionPacket` (`ServerExplosion` for Wind Burst, Wind Charge, TNT, Crystals, Anchors), magnitude-gated `ClientboundSetEntityMotionPacket`, `ClientboundExplodePacket`, Spear `STAB`, `isIgnoringFallDamageFromCurrentImpulse()`, and `isInPostImpulseGraceTime()`.
 - **Specialists & Honeypots:**
   - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
   - `AttributeSwapDetector` — detects automated/macro attribute-swap round-trips (`SetCarriedItem A→B → Attack → B→A`) with sub-8ms packet-sandwich or low-variance timing detection (lag/ping-gated, ignores normal human swaps).
   - `MiningBehaviorTracker` — hidden-vein X-Ray / CaveFinder heuristic (ignores cave-exposed ores and deduplicates veins).
-  - `HoneypotEspTrap` — synthetic client-side hidden bait entity behind solid walls to catch KillAura / ESP / tracers (Paper & Fabric).
+  - `HoneypotEspTrap` — synthetic client-side hidden bait entity placed inside solid occluding blocks behind walls (dual eye+feet occlusion verified at spawn, every tick, and on attack; skipped/despawned when gliding, launching, within 8 blocks, or on line of sight) to catch KillAura / ESP / tracers (Paper & Fabric).
   - `HoneypotOreTrap` — targeted fake client-side bait ores for underground X-Ray detection (Paper & Fabric).
 - **Automated Permanent Ban Engine (`AutoBanEngine`):**
   - Evidence-tiered permanent bans (`BAN` default, plus `WAVE` and `SHADOW` modes) with no temp-ban ladder required.
@@ -47,7 +49,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - PaperMC: `26.4.1.build.90-beta`
   - Fabric: Loader `>=0.16.0` (built with `0.20.1`) + Fabric API (`0.170.1+26.4.1`)
 - **Gradle:** Installed locally (no `gradlew` wrapper is currently included)
-- **Trainer (optional):** Python 3.12 with `numpy`, `torch`, `scikit-learn`, and `onnxruntime`
+- **Trainer (optional):** Python 3.12 with `numpy`, `torch`, `scikit-learn`, `onnx`, `onnxscript`, and `onnxruntime`
 
 ## Building & Testing
 
@@ -100,7 +102,9 @@ python train.py --data dataset.npz \
   --weights-out ../core/src/main/resources/mlac/model_weights.json
 ```
 
-`trainer/dataset.npz` (18,036 windows, shape `[18036, 64, 34]`, `float32`) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` and `trainer/live_recordings/cheat.jsonl` (synthetic test-bot recordings generated with `RawTcpMcClient.java`).
+`trainer/dataset.npz` (12,971 windows, shape `[12971, 64, 34]`, `float32`: 8,049 legit / 4,922 cheat) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` (1,049 windows: test harness + real Wind Burst, Spear Lunge, Mace Elytra PvP, and vanilla Elytra glide gameplay) and `trainer/live_recordings/cheat.jsonl` (422 windows: test harness + real Meteor ElytraFly recordings).
+
+`train.py` uses a leak-free stratified split with ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.8.7` held-out test set (`n=1,959`), the model achieves `ROC-AUC = 0.999997`, `P = 1.00000`, `R = 0.99733`, and `FPR = 0.0000% (0/1211)` at threshold `0.85` (PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
 
 ## License
 
