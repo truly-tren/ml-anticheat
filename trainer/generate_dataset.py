@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Hybrid synthetic + live-server dataset generator for ML Anti-Cheat (Minecraft 26.4.1).
-Matches com.mlac.core.FeatureSchema exactly: [N, 64, 34] float32.
+Matches com.mlac.core.FeatureSchema exactly: [N, 64, 38] float32.
 
 Ingests any real JSONL windows recorded from Paper/Fabric 26.4.1 via `/mlac record`
 or the raw-TCP test client harness (--live-dir <path>).
@@ -15,7 +15,8 @@ from pathlib import Path
 import numpy as np
 
 WINDOW_SIZE = 64
-NUM_FEATURES = 34
+NUM_FEATURES = 38
+LEGACY_NUM_FEATURES = 34
 
 # Feature indices matching FeatureSchema.java
 F_DX, F_DY, F_DZ, F_HSPEED, F_VACCEL = 0, 1, 2, 3, 4
@@ -28,6 +29,7 @@ F_GCD_YAW, F_GCD_PITCH, F_ATK, F_ATK_INT, F_TDIST, F_TANG = 18, 19, 20, 21, 22, 
 F_BRK_RATIO, F_BRK_DONE, F_BRK_CAD = 24, 25, 26
 F_PLC_SNAP, F_PLC_FLAG, F_SLOT = 27, 28, 29
 F_PING, F_MSPT, F_PKT_INT, F_PKTS_TICK = 30, 31, 32, 33
+F_LEVITATION, F_SLOW_FALL, F_SPECIAL_BLOCK, F_HURT = 34, 35, 36, 37
 
 
 def wrap_deg(d: np.ndarray | float) -> np.ndarray | float:
@@ -296,6 +298,207 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
             w[t, F_ATK_INT] = float(min(40, t - last_atk))
         apply_network(w, rng, 15.0, 180.0, jitter_scale=1.2)
 
+    elif profile == "ice_soul_speed_movement":
+        # Minecraft Wiki mechanics: Soul Speed I-III (1.405x-1.615x), Blue/Packed Ice slipperiness (0.989/0.985),
+        # ice-boat highways, and Frost Walker momentum preservation.
+        mode = rng.choice(["blue_ice_sprint", "soul_speed", "ice_boat", "frost_walker"])
+        if mode == "ice_boat":
+            w[:, F_VEHICLE] = 1.0
+            w[:, F_ONGROUND] = 1.0
+            w[:, F_SPEED_MOD] = 1.0
+            sp_base = rng.uniform(1.4, 3.6)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.03)
+                sp = max(0.4, sp_base + rng.normal(0.0, 0.12))
+                w[t, F_DX] = np.clip(np.cos(heading) * sp, -4.0, 4.0)
+                w[t, F_DZ] = np.clip(np.sin(heading) * sp, -4.0, 4.0)
+        elif mode == "soul_speed":
+            lvl = int(rng.choice([1, 2, 3]))
+            mult = 1.3 + lvl * 0.105
+            w[:, F_SPEED_MOD] = mult
+            w[:, F_MFLAGS] = 1.0
+            sp_base = 0.28 * (mult / 1.3)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.05)
+                sp = sp_base * rng.uniform(0.90, 1.08)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+        else:
+            # Blue/packed ice sprint-jump or frost walker dash
+            w[:, F_SPEED_MOD] = 1.3
+            w[:, F_MFLAGS] = 1.0
+            sp_base = rng.uniform(0.36, 0.72) if mode == "blue_ice_sprint" else rng.uniform(0.24, 0.34)
+            jump_phase = -1
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.05)
+                if jump_phase < 0 and rng.random() < 0.12:
+                    jump_phase = 0
+                if jump_phase >= 0:
+                    w[t, F_ONGROUND] = 0.0
+                    w[t, F_DY] = 0.42 - 0.08 * jump_phase
+                    sp = sp_base * rng.uniform(0.95, 1.18)
+                    jump_phase += 1
+                    if jump_phase > 10 or w[t, F_DY] < -0.50:
+                        jump_phase = -1
+                else:
+                    w[t, F_ONGROUND] = 1.0
+                    w[t, F_DY] = 0.0
+                    sp = sp_base * rng.uniform(0.92, 1.08)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+        human_rotation(w, rng, sens_step, 0.9)
+        apply_network(w, rng, 10.0, 170.0, jitter_scale=1.1)
+
+    elif profile == "special_vertical_blocks":
+        # Minecraft Wiki mechanics: soul sand/magma bubble columns (~11 b/s = ~0.55 b/t),
+        # slime block bounces, honey block slow/wall-slide, scaffolding climb, cobweb/powder snow,
+        # levitation, and slow falling.
+        mode = rng.choice(["bubble_up", "bubble_down", "slime_bounce", "honey_slide", "scaffolding", "cobweb_snow", "slow_fall", "levitation"])
+        if mode == "bubble_up":
+            w[:, F_LIQUID] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            for t in range(WINDOW_SIZE):
+                w[t, F_DY] = rng.uniform(0.45, 0.62)
+                w[t, F_DX] = rng.normal(0.0, 0.04)
+                w[t, F_DZ] = rng.normal(0.0, 0.04)
+        elif mode == "bubble_down":
+            w[:, F_LIQUID] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            for t in range(WINDOW_SIZE):
+                w[t, F_DY] = rng.uniform(-0.48, -0.25)
+                w[t, F_DX] = rng.normal(0.0, 0.04)
+                w[t, F_DZ] = rng.normal(0.0, 0.04)
+        elif mode == "slime_bounce":
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_SPECIAL_BLOCK] = 1.0
+            dy_cur = float(rng.uniform(-0.95, -0.45))
+            sp_h = rng.uniform(0.05, 0.25)
+            for t in range(WINDOW_SIZE):
+                w[t, F_DX] = np.cos(heading) * sp_h
+                w[t, F_DZ] = np.sin(heading) * sp_h
+                w[t, F_DY] = dy_cur
+                dy_cur -= 0.08
+                if dy_cur < -0.95:
+                    w[t, F_ONGROUND] = 1.0
+                    dy_cur = float(rng.uniform(0.55, 0.90))
+                else:
+                    w[t, F_ONGROUND] = 0.0
+        elif mode == "honey_slide":
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_SPECIAL_BLOCK] = 1.0
+            for t in range(WINDOW_SIZE):
+                w[t, F_DY] = rng.uniform(-0.14, -0.05)
+                w[t, F_DX] = rng.normal(0.0, 0.015)
+                w[t, F_DZ] = rng.normal(0.0, 0.015)
+        elif mode == "scaffolding":
+            w[:, F_CLIMB] = 1.0
+            w[:, F_SPECIAL_BLOCK] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            dir_y = float(rng.choice([-0.18, 0.18, 0.22]))
+            for t in range(WINDOW_SIZE):
+                w[t, F_DY] = dir_y + rng.normal(0.0, 0.01)
+                w[t, F_DX] = rng.normal(0.0, 0.03)
+                w[t, F_DZ] = rng.normal(0.0, 0.03)
+        elif mode == "cobweb_snow":
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_SPECIAL_BLOCK] = 1.0
+            for t in range(WINDOW_SIZE):
+                w[t, F_DX] = rng.normal(0.0, 0.025)
+                w[t, F_DZ] = rng.normal(0.0, 0.025)
+                w[t, F_DY] = rng.uniform(-0.08, -0.02)
+        elif mode == "slow_fall":
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_SLOW_FALL] = 1.0
+            sp_h = rng.uniform(0.10, 0.26)
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.06)
+                w[t, F_DX] = np.cos(heading) * sp_h
+                w[t, F_DZ] = np.sin(heading) * sp_h
+                w[t, F_DY] = rng.uniform(-0.11, -0.04)
+        else:  # levitation
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_LEVITATION] = 1.0
+            lvl = int(rng.choice([1, 2, 3]))
+            for t in range(WINDOW_SIZE):
+                w[t, F_DY] = rng.uniform(0.04 * lvl, 0.06 * lvl)
+                w[t, F_DX] = rng.normal(0.0, 0.05)
+                w[t, F_DZ] = rng.normal(0.0, 0.05)
+        human_rotation(w, rng, sens_step, 0.85)
+        apply_network(w, rng, 10.0, 175.0, jitter_scale=1.1)
+
+    elif profile == "combat_mobility_vanilla":
+        # Minecraft Wiki mechanics: Riptide trident, Wind Charge / Wind Burst I-III,
+        # Spear Lunge forward burst, Swift Sneak III, Depth Strider III.
+        mode = rng.choice(["riptide", "wind_burst", "spear_lunge", "swift_sneak", "depth_strider"])
+        if mode == "riptide":
+            w[:, F_ONGROUND] = 0.0
+            if rng.random() < 0.4:
+                w[:, F_LIQUID] = 1.0
+            dy_cur = float(rng.uniform(0.7, 1.35))
+            sp_h = float(rng.uniform(1.1, 2.4))
+            for t in range(WINDOW_SIZE):
+                if t % 28 == 0 and t > 0:
+                    dy_cur = float(rng.uniform(0.65, 1.25))
+                    sp_h = float(rng.uniform(1.0, 2.2))
+                w[t, F_DX] = np.cos(heading) * sp_h
+                w[t, F_DZ] = np.sin(heading) * sp_h
+                w[t, F_DY] = dy_cur
+                dy_cur = max(-1.2, dy_cur - 0.08)
+                sp_h = max(0.25, sp_h * 0.96)
+        elif mode == "wind_burst":
+            w[:, F_ONGROUND] = 0.0
+            dy_cur = float(rng.uniform(0.85, 1.65))
+            sp_h = float(rng.uniform(0.22, 0.48))
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.06)
+                w[t, F_DX] = np.cos(heading) * sp_h
+                w[t, F_DZ] = np.sin(heading) * sp_h
+                w[t, F_DY] = dy_cur
+                dy_cur -= 0.08
+                if dy_cur < -1.4:
+                    w[t, F_ATK] = 1.0
+                    w[t, F_TDIST] = rng.uniform(2.0, 3.6)
+                    w[t, F_TANG] = rng.uniform(3.0, 18.0)
+                    dy_cur = float(rng.uniform(0.80, 1.55))
+        elif mode == "spear_lunge":
+            w[:, F_SPEED_MOD] = 1.3
+            w[:, F_MFLAGS] = 1.0
+            sp_h = 0.25
+            for t in range(WINDOW_SIZE):
+                if t % 18 == 0:
+                    sp_h = float(rng.uniform(0.65, 1.25))
+                    w[t, F_ATK] = 1.0
+                    w[t, F_TDIST] = rng.uniform(2.8, 4.4)
+                    w[t, F_TANG] = rng.uniform(3.0, 18.0)
+                    w[t, F_ONGROUND] = 0.0
+                    w[t, F_DY] = rng.uniform(0.05, 0.28)
+                else:
+                    w[t, F_DY] = max(-0.45, w[t - 1, F_DY] - 0.08) if t > 0 and w[t - 1, F_ONGROUND] == 0.0 else 0.0
+                    w[t, F_ONGROUND] = 1.0 if abs(w[t, F_DY]) < 0.02 else 0.0
+                    sp_h = max(0.20, sp_h * 0.86)
+                w[t, F_DX] = np.cos(heading) * sp_h
+                w[t, F_DZ] = np.sin(heading) * sp_h
+        elif mode == "swift_sneak":
+            w[:, F_SPEED_MOD] = 0.75
+            w[:, F_MFLAGS] = -0.5
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.05)
+                sp = rng.uniform(0.11, 0.17)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+        else:  # depth_strider
+            w[:, F_LIQUID] = 1.0
+            w[:, F_ONGROUND] = 0.0
+            w[:, F_SPEED_MOD] = 1.0
+            for t in range(WINDOW_SIZE):
+                heading += rng.normal(0.0, 0.08)
+                sp = rng.uniform(0.20, 0.34)
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+                w[t, F_DY] = rng.normal(0.0, 0.04)
+        human_rotation(w, rng, sens_step, 1.1)
+        apply_network(w, rng, 10.0, 185.0, jitter_scale=1.2)
+
     elif profile == "high_ping_jitter":
         # CRITICAL: 50-250ms simulated jitter (plus lag bursts & MSPT spikes) with normal gameplay!
         sprint = rng.random() < 0.7
@@ -349,6 +552,23 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
             w[t, F_ATK_INT] = float(min(40, t - last_atk))
             if w[t, F_SLOT] == 0.0 and rng.random() < 0.08:
                 w[t, F_SLOT] = 1.0
+        # Legitimate PvP knockback reactions when hurtTime > 0
+        if rng.random() < 0.70:
+            kb_left = 0
+            for t in range(WINDOW_SIZE):
+                if kb_left == 0 and rng.random() < 0.06:
+                    kb_left = int(rng.integers(5, 10))
+                    kb_ang = heading + np.pi + rng.normal(0.0, 0.4)
+                    # Netherite KB resistance occasionally softens (but rarely completely zeroes) knockback
+                    netherite_res = rng.random() < 0.20
+                    kb_h = rng.uniform(0.14, 0.30) if netherite_res else rng.uniform(0.32, 0.62)
+                    w[t, F_DX] = np.cos(kb_ang) * kb_h
+                    w[t, F_DZ] = np.sin(kb_ang) * kb_h
+                    w[t, F_DY] = rng.uniform(0.22, 0.42)
+                    w[t, F_ONGROUND] = 0.0
+                if kb_left > 0:
+                    w[t, F_HURT] = 1.0
+                    kb_left -= 1
         apply_network(w, rng, 15.0, 190.0, jitter_scale=1.3)
 
     else:
@@ -516,6 +736,115 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 last_atk = t
             w[t, F_ATK_INT] = float(min(40, t - last_atk))
 
+    elif profile == "water_walk_jesus":
+        # Hacked Jesus / WaterWalk: full walk/sprint speed gliding flat on top of liquid surface
+        w[:, F_LIQUID] = 1.0
+        w[:, F_ONGROUND] = float(rng.choice([0.0, 1.0]))
+        w[:, F_SPEED_MOD] = rng.choice([1.0, 1.3])
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 0.0, 190.0, jitter_scale=1.0)
+        sp = rng.uniform(0.23, 0.36)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.03)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+            w[t, F_DY] = rng.normal(0.0, 0.002)  # unnaturally dead-flat on water surface
+        human_rotation(w, rng, 0.15, 0.7)
+
+    elif profile == "scaffold_snap_bridge":
+        # Hacked Scaffold / fast snap-bridge: brisk movement + rapid block placements with sharp off-GCD snaps
+        w[:, F_SPEED_MOD] = 1.0
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.0)
+        sp = rng.uniform(0.18, 0.28)
+        cad = int(rng.integers(2, 5))
+        for t in range(WINDOW_SIZE):
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+            if t % cad == 0:
+                w[t, F_PLC_FLAG] = 1.0
+                w[t, F_PLC_SNAP] = rng.uniform(55.0, 165.0)
+                w[t, F_DYAW] = float(rng.choice([-1.0, 1.0]) * rng.uniform(45.0, 160.0))
+                w[t, F_DPITCH] = float(rng.uniform(25.0, 65.0))
+                w[t, F_GCD_YAW] = rng.uniform(0.22, 0.49)
+                w[t, F_GCD_PITCH] = rng.uniform(0.20, 0.49)
+                w[t, F_SLOT] = float(rng.choice([0.0, 1.0, 2.0]))
+            else:
+                w[t, F_DYAW] = rng.normal(0.0, 0.3)
+                w[t, F_DPITCH] = rng.normal(0.0, 0.2)
+
+    elif profile == "blink_lag_abuse":
+        # Intentional Blink / fake-lag packets: long artificial stalls + huge catch-up jump at LOW ping & LOW MSPT
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        base_ping = rng.uniform(5.0, 75.0)
+        w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, 2.0, WINDOW_SIZE), 0.0, 95.0)
+        w[:, F_MSPT] = np.clip(rng.uniform(2.0, 24.0) + rng.normal(0.0, 1.0, WINDOW_SIZE), 0.5, 32.0)
+        human_rotation(w, rng, 0.15, 0.9)
+        t = 0
+        while t < WINDOW_SIZE:
+            stall = int(rng.integers(7, 17))
+            for k in range(stall):
+                if t + k < WINDOW_SIZE:
+                    w[t + k, F_PKTS_TICK] = 0.0
+                    w[t + k, F_PKT_INT] = rng.uniform(220.0, 480.0)
+                    w[t + k, F_DX] = 0.0
+                    w[t + k, F_DZ] = 0.0
+            burst_t = t + stall
+            if burst_t < WINDOW_SIZE:
+                pkts = float(min(10, stall))
+                w[burst_t, F_PKTS_TICK] = pkts
+                w[burst_t, F_PKT_INT] = rng.uniform(0.5, 6.0)
+                jump = float(np.clip(pkts * rng.uniform(0.24, 0.34), 1.4, 3.8))
+                w[burst_t, F_DX] = np.cos(heading) * jump
+                w[burst_t, F_DZ] = np.sin(heading) * jump
+            t += stall + 1 + int(rng.integers(0, 4))
+
+    elif profile == "attribute_swap_jitter_macro":
+        # Randomized-delay attribute-swap macro (evades rigid fixed-interval checks)
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.1)
+        human_rotation(w, rng, 0.15, 1.3)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.12)
+            sp = rng.uniform(0.19, 0.30)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        last_atk = -10
+        for t in range(WINDOW_SIZE):
+            if (t - last_atk) >= int(rng.integers(7, 15)):
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(1.8, 3.5)
+                w[t, F_TANG] = rng.uniform(0.6, 8.5)
+                w[t, F_SLOT] = float(rng.choice([2.0, 2.0, 3.0, 4.0]))
+                last_atk = t
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+
+    elif profile == "anti_knockback_velocity":
+        # Anti-KB / Velocity cheat: repeated hurtTime > 0 episodes with virtually zero knockback displacement
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.1)
+        human_rotation(w, rng, 0.15, 1.1)
+        sp = rng.uniform(0.21, 0.30)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.05)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+            w[t, F_DY] = 0.0
+            w[t, F_ONGROUND] = 1.0
+        # 2-4 hit episodes with zero knockback impulse / grounded locked motion
+        hit_t = int(rng.integers(4, 14))
+        while hit_t < WINDOW_SIZE - 2:
+            dur = int(rng.integers(6, 10))
+            w[hit_t:min(WINDOW_SIZE, hit_t + dur), F_HURT] = 1.0
+            w[hit_t, F_ATK] = float(rng.choice([0.0, 1.0]))
+            if w[hit_t, F_ATK] > 0.5:
+                w[hit_t, F_TDIST] = rng.uniform(1.9, 3.2)
+                w[hit_t, F_TANG] = rng.uniform(1.0, 9.0)
+            hit_t += dur + int(rng.integers(5, 13))
+
     elif profile == "elytra_fly":
         # Meteor/hacked ElytraFly: gliding with dead-flat hover (dy ~= 0) or constant locked climb (va ~= 0)
         w[:, F_GLIDE] = 1.0
@@ -616,9 +945,14 @@ def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float
                     continue
                 obj = json.loads(line)
                 arr = np.asarray(obj["window"], dtype=np.float32)
-                if arr.size != WINDOW_SIZE * NUM_FEATURES:
+                if arr.size == WINDOW_SIZE * NUM_FEATURES:
+                    win = arr.reshape(WINDOW_SIZE, NUM_FEATURES)
+                elif arr.size == WINDOW_SIZE * LEGACY_NUM_FEATURES:
+                    # Zero-pad legacy 34-feature recordings for the 4 new context columns
+                    win = np.zeros((WINDOW_SIZE, NUM_FEATURES), dtype=np.float32)
+                    win[:, :LEGACY_NUM_FEATURES] = arr.reshape(WINDOW_SIZE, LEGACY_NUM_FEATURES)
+                else:
                     continue
-                win = arr.reshape(WINDOW_SIZE, NUM_FEATURES)
                 prof = str(obj.get("profile", prof_name))
                 player = str(obj.get("player", "unknown"))
                 explicit_session = obj.get("sessionId") or obj.get("session")
@@ -649,32 +983,40 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=Path("dataset.npz"))
     parser.add_argument("--live-dir", type=Path, default=Path("live_recordings"))
-    parser.add_argument("--legit-count", type=int, default=7000)
-    parser.add_argument("--cheat-count", type=int, default=4500)
+    parser.add_argument("--legit-count", type=int, default=8800)
+    parser.add_argument("--cheat-count", type=int, default=6000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     rng = np.random.default_rng(args.seed)
 
     legit_profiles = [
-        ("walk_sprint_jump", 0.22),
+        ("walk_sprint_jump", 0.15),
         ("stairs_water_elytra_vehicle", 0.16),
-        ("eff5_haste_mining", 0.14),
-        ("chaotic_mouse_flicks", 0.14),
-        ("high_ping_jitter", 0.20),
-        ("legit_pvp_combat", 0.08),
-        ("idle_building", 0.06),
+        ("eff5_haste_mining", 0.09),
+        ("chaotic_mouse_flicks", 0.09),
+        ("high_ping_jitter", 0.14),
+        ("legit_pvp_combat", 0.10),
+        ("idle_building", 0.05),
+        ("ice_soul_speed_movement", 0.07),
+        ("special_vertical_blocks", 0.08),
+        ("combat_mobility_vanilla", 0.07),
     ]
     cheat_profiles = [
-        ("rotation_snap_aimbot", 0.15),
-        ("automated_pathing", 0.13),
-        ("impossible_break_cadence", 0.13),
-        ("timer_speed_drift", 0.13),
-        ("smooth_aimbot_hybrid", 0.07),
-        ("fly_hover", 0.10),
-        ("nofall_spoof", 0.10),
-        ("attribute_swap_macro", 0.10),
-        ("elytra_fly", 0.09),
+        ("rotation_snap_aimbot", 0.10),
+        ("automated_pathing", 0.08),
+        ("impossible_break_cadence", 0.09),
+        ("timer_speed_drift", 0.09),
+        ("smooth_aimbot_hybrid", 0.05),
+        ("fly_hover", 0.08),
+        ("nofall_spoof", 0.07),
+        ("attribute_swap_macro", 0.06),
+        ("attribute_swap_jitter_macro", 0.05),
+        ("elytra_fly", 0.08),
+        ("water_walk_jesus", 0.06),
+        ("scaffold_snap_bridge", 0.06),
+        ("blink_lag_abuse", 0.06),
+        ("anti_knockback_velocity", 0.07),
     ]
 
     xs: list[np.ndarray] = []

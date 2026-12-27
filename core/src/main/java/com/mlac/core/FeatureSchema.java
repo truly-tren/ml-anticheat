@@ -2,11 +2,11 @@ package com.mlac.core;
 
 /**
  * Shared feature schema identical across core, paper, fabric, and trainer.
- * Tensor shape fed to the model: [batch, WINDOW_SIZE (64), NUM_FEATURES (34)].
+ * Tensor shape fed to the model: [batch, WINDOW_SIZE (64), NUM_FEATURES (38)].
  */
 public final class FeatureSchema {
     public static final int WINDOW_SIZE = 64;
-    public static final int NUM_FEATURES = 34;
+    public static final int NUM_FEATURES = 38;
     public static final int WINDOW_FLOATS = WINDOW_SIZE * NUM_FEATURES;
     public static final int DEFAULT_STRIDE = 16;
 
@@ -50,6 +50,12 @@ public final class FeatureSchema {
     public static final int F_PACKET_INTERVAL_MS = 32;
     public static final int F_PACKETS_PER_TICK = 33;
 
+    // Special vanilla state & knockback context (34..37)
+    public static final int F_HAS_LEVITATION = 34;
+    public static final int F_HAS_SLOW_FALLING = 35;
+    public static final int F_IN_SPECIAL_BLOCK = 36;
+    public static final int F_HURT_ACTIVE = 37;
+
     public static final String[] NAMES = {
         "deltaX", "deltaY", "deltaZ", "horizSpeed", "vertAccel",
         "onGround", "inLiquid", "onClimbable", "isGliding", "isVehicle",
@@ -59,7 +65,8 @@ public final class FeatureSchema {
         "targetDistance", "targetAngleDelta",
         "breakDurationRatio", "breakCompleted", "breakCadenceTicks",
         "placeAngleSnap", "placeFlag", "slotSwitchCount",
-        "pingMs", "serverMspt", "packetIntervalMs", "packetsPerTick"
+        "pingMs", "serverMspt", "packetIntervalMs", "packetsPerTick",
+        "hasLevitation", "hasSlowFalling", "inSpecialBlock", "hurtActive"
     };
 
     private FeatureSchema() {}

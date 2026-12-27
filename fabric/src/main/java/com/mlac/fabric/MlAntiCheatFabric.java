@@ -268,6 +268,45 @@ public final class MlAntiCheatFabric implements ModInitializer {
                                 ctx.getSource().sendSuccess(() -> Component.literal("[MLAC] Cleared all anti-cheat state and evidence for " + raw + " (" + id + ")."), false);
                                 return Command.SINGLE_SUCCESS;
                             })))
+                    .then(Commands.literal("reload").executes(ctx -> {
+                        reloadAllConfigs(dataDir);
+                        ctx.getSource().sendSuccess(() -> Component.literal(
+                            "[MLAC] Config reloaded (autoban=" + (AUTO_BAN_CONFIG.enabled ? AUTO_BAN_CONFIG.resolvedMode() : "OFF")
+                                + ", antiesp=" + ANTI_ESP.enabled + ")."
+                        ), false);
+                        return Command.SINGLE_SUCCESS;
+                    }))
+                    .then(Commands.literal("profile")
+                        .then(Commands.argument("target", StringArgument.word())
+                            .executes(ctx -> {
+                                String raw = StringArgument.getString(ctx, "target");
+                                MinecraftServer srv = ctx.getSource().getServer();
+                                UUID id = resolvePlayerId(srv, raw);
+                                if (id == null) {
+                                    ctx.getSource().sendFailure(Component.literal("[MLAC] Could not resolve player or UUID: " + raw));
+                                    return 0;
+                                }
+                                ServerPlayer online = srv.getPlayerList().getPlayer(id);
+                                PlayerTelemetryState st = ENGINE.get(id);
+                                long nowMs = System.currentTimeMillis();
+                                String pingStr = online != null ? (online.connection.latency() + "ms") : "offline";
+                                String mlStr = st != null
+                                    ? String.format(
+                                        Locale.ROOT,
+                                        "rows=%d/%d p=%.2f agg=%.2f buf=%.1f sup=%s rec=%s espBait=%s oreBaits=%d",
+                                        st.getFilledRows(), com.mlac.core.FeatureSchema.WINDOW_SIZE,
+                                        st.getScorer().getLastWindowProb(), st.getScorer().getLastAggScore(),
+                                        st.getScorer().getBuffer(), st.isMlSuppressed(),
+                                        st.getRecordLabel() != null ? st.getRecordLabel() : "none",
+                                        st.getHoneypotEspTrap().isActive(), st.getHoneypotTrap().activeCount()
+                                    )
+                                    : "untracked";
+                                String evStr = AUTO_BAN_ENGINE != null ? AUTO_BAN_ENGINE.summarizePlayer(id, nowMs) : "off";
+                                ctx.getSource().sendSuccess(() -> Component.literal(
+                                    "[MLAC] Profile " + raw + " (" + id + ") ping=" + pingStr + "\n  ML: " + mlStr + "\n  Evidence: " + evStr
+                                ), false);
+                                return Command.SINGLE_SUCCESS;
+                            })))
                     .then(Commands.literal("status").executes(ctx -> {
                         AsyncAntiCheatEngine.StatusSnapshot s = ENGINE.status();
                         float mspt = SERVER != null ? SERVER.getCurrentSmoothedTickTime() : 0f;
@@ -423,6 +462,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 sp.isShiftKeyDown(),
                 speedMod, jumpMod,
                 pingMs, mspt,
+                levitation, slowFalling, inSpecialBlock || onBounceOrSticky, sp.hurtTime > 0,
                 stride
             );
             if (ready) {
@@ -772,6 +812,25 @@ public final class MlAntiCheatFabric implements ModInitializer {
             LOGGER.warn("Failed to read/write autoban.json, using defaults: {}", e.getMessage());
             return new AutoBanConfig();
         }
+    }
+
+    private static void reloadAllConfigs(Path dataDir) {
+        CONFIG = loadOrCreateConfig(dataDir);
+        PHYSICS_CONFIG = loadOrCreatePhysicsConfig(dataDir);
+        AUTO_BAN_CONFIG = loadOrCreateAutoBanConfig(dataDir);
+        AntiEspState reloadedEsp = loadOrCreateAntiEspConfig(dataDir);
+        if (ANTI_ESP != null) {
+            ANTI_ESP.enabled = reloadedEsp.enabled;
+            ANTI_ESP.minDistance = reloadedEsp.minDistance;
+            ANTI_ESP.maxCheckDistance = reloadedEsp.maxCheckDistance;
+            ANTI_ESP.checkIntervalTicks = reloadedEsp.checkIntervalTicks;
+            ANTI_ESP.hideConfirmStreak = reloadedEsp.hideConfirmStreak;
+            ANTI_ESP.maxRaycastsPerUpdate = reloadedEsp.maxRaycastsPerUpdate;
+        } else {
+            ANTI_ESP = reloadedEsp;
+        }
+        if (ENGINE != null) ENGINE.setConfig(CONFIG);
+        if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.setConfig(AUTO_BAN_CONFIG);
     }
 
     private static AntiEspState loadOrCreateAntiEspConfig(Path dataDir) {

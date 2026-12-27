@@ -256,6 +256,52 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                                 ctx.getSource().getSender().sendMessage(Component.text("[MLAC] Cleared all anti-cheat state and evidence for " + raw + " (" + id + ").", NamedTextColor.GREEN));
                                 return Command.SINGLE_SUCCESS;
                             })))
+                    .then(Commands.literal("reload").executes(ctx -> {
+                        reloadAllConfigs();
+                        ctx.getSource().getSender().sendMessage(Component.text(
+                            "[MLAC] Config reloaded (autoban=" + (autoBanConfig.enabled ? autoBanConfig.resolvedMode() : "OFF")
+                                + ", antiesp=" + antiEsp.enabled + ").",
+                            NamedTextColor.GREEN
+                        ));
+                        return Command.SINGLE_SUCCESS;
+                    }))
+                    .then(Commands.literal("profile")
+                        .then(Commands.argument("target", StringArgumentType.word())
+                            .suggests((c, b) -> {
+                                for (Player online : Bukkit.getOnlinePlayers()) {
+                                    b.suggest(online.getName());
+                                }
+                                return b.buildFuture();
+                            })
+                            .executes(ctx -> {
+                                String raw = StringArgumentType.getString(ctx, "target");
+                                UUID id = resolvePlayerId(raw);
+                                if (id == null) {
+                                    ctx.getSource().getSender().sendMessage(Component.text("[MLAC] Could not resolve player or UUID: " + raw, NamedTextColor.RED));
+                                    return 0;
+                                }
+                                Player online = Bukkit.getPlayer(id);
+                                PlayerTelemetryState st = engine.get(id);
+                                long nowMs = System.currentTimeMillis();
+                                String pingStr = online != null ? (((CraftPlayer) online).getHandle().connection.latency() + "ms") : "offline";
+                                String mlStr = st != null
+                                    ? String.format(
+                                        Locale.ROOT,
+                                        "rows=%d/%d p=%.2f agg=%.2f buf=%.1f sup=%s rec=%s espBait=%s oreBaits=%d",
+                                        st.getFilledRows(), com.mlac.core.FeatureSchema.WINDOW_SIZE,
+                                        st.getScorer().getLastWindowProb(), st.getScorer().getLastAggScore(),
+                                        st.getScorer().getBuffer(), st.isMlSuppressed(),
+                                        st.getRecordLabel() != null ? st.getRecordLabel() : "none",
+                                        st.getHoneypotEspTrap().isActive(), st.getHoneypotTrap().activeCount()
+                                    )
+                                    : "untracked";
+                                String evStr = autoBanEngine != null ? autoBanEngine.summarizePlayer(id, nowMs) : "off";
+                                ctx.getSource().getSender().sendMessage(Component.text(
+                                    "[MLAC] Profile " + raw + " (" + id + ") ping=" + pingStr + "\n  ML: " + mlStr + "\n  Evidence: " + evStr,
+                                    NamedTextColor.AQUA
+                                ));
+                                return Command.SINGLE_SUCCESS;
+                            })))
                     .then(Commands.literal("status").executes(ctx -> {
                         AsyncAntiCheatEngine.StatusSnapshot s = engine.status();
                         MinecraftServer srv = ((CraftServer) Bukkit.getServer()).getServer();
@@ -666,6 +712,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 sp.isShiftKeyDown(),
                 speedMod, jumpMod,
                 pingMs, mspt,
+                levitation, slowFalling, inSpecialBlock || onBounceOrSticky, sp.hurtTime > 0,
                 stride
             );
             if (ready) {
@@ -1164,6 +1211,26 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         ab.waveMaxDelayMs = getConfig().getLong("auto-ban.wave-max-delay-ms", ab.waveMaxDelayMs);
         ab.banMessage = getConfig().getString("auto-ban.ban-message", ab.banMessage);
         return ab;
+    }
+
+    private void reloadAllConfigs() {
+        reloadConfig();
+        this.scoringConfig = loadConfig();
+        this.physicsConfig = loadPhysicsConfig();
+        this.autoBanConfig = loadAutoBanConfig();
+        AntiEspState reloadedEsp = loadAntiEspConfig();
+        if (this.antiEsp != null) {
+            this.antiEsp.enabled = reloadedEsp.enabled;
+            this.antiEsp.minDistance = reloadedEsp.minDistance;
+            this.antiEsp.maxCheckDistance = reloadedEsp.maxCheckDistance;
+            this.antiEsp.checkIntervalTicks = reloadedEsp.checkIntervalTicks;
+            this.antiEsp.hideConfirmStreak = reloadedEsp.hideConfirmStreak;
+            this.antiEsp.maxRaycastsPerUpdate = reloadedEsp.maxRaycastsPerUpdate;
+        } else {
+            this.antiEsp = reloadedEsp;
+        }
+        if (this.engine != null) this.engine.setConfig(this.scoringConfig);
+        if (this.autoBanEngine != null) this.autoBanEngine.setConfig(this.autoBanConfig);
     }
 
     private AntiEspState loadAntiEspConfig() {

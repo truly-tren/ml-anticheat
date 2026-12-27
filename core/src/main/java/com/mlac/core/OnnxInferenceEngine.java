@@ -9,7 +9,7 @@ import java.util.Collections;
 
 /**
  * Off-main-thread ONNX Runtime inference engine.
- * Expects model input shape [1, WINDOW_SIZE (64), NUM_FEATURES (34)] named "input",
+ * Expects model input shape [1, WINDOW_SIZE (64), NUM_FEATURES (38)] named "input",
  * and output shape [1, 1] probability in [0, 1].
  */
 public final class OnnxInferenceEngine implements InferenceEngine {

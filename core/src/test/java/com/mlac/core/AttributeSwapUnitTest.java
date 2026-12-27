@@ -76,4 +76,24 @@ class AttributeSwapUnitTest {
         assertNotNull(alert);
         assertTrue(alert.contains("macro-timing"));
     }
+
+    @Test
+    void detectsRandomizedJitterAttributeSwapMacros() {
+        AttributeSwapDetector det = new AttributeSwapDetector();
+        long t = 4_000_000_000L;
+        assertNull(det.onSlotChange(0, t, 30f, 10f));
+
+        // High variance (9..26ms) bypasses stddev<=6ms, but 7/8 <= 28ms is still macro-fast
+        long[] jitteredMs = {9, 25, 11, 26, 13, 24, 10, 22};
+        String alert = null;
+        for (int i = 0; i < jitteredMs.length; i++) {
+            long base = t + (i + 1) * 550_000_000L;
+            assertNull(det.onSlotChange(2, base, 30f, 10f));
+            det.onAttack(base + (jitteredMs[i] / 2) * 1_000_000L, 30f, 10f);
+            String res = det.onSlotChange(0, base + jitteredMs[i] * 1_000_000L, 30f, 10f);
+            if (res != null) alert = res;
+        }
+        assertNotNull(alert);
+        assertTrue(alert.contains("jittered-macro"));
+    }
 }

@@ -15,12 +15,15 @@ import java.util.Locale;
 public final class AttributeSwapDetector {
     private static final double FAST_SWAP_MS = 8.0;
     private static final double MACRO_MAX_SWAP_MS = 65.0;
+    private static final double JITTER_MAX_SWAP_MS = 28.0;
     private static final double PRE_ATTACK_MAX_MS = 60.0;
     private static final double MACRO_MAX_STDDEV_MS = 6.0;
     private static final long MIN_ATTACK_GAP_NS = 120_000_000L; // 120ms
     private static final long ALERT_COOLDOWN_MS = 10_000L;
     private static final int FAST_STREAK_REQUIRED = 4;
     private static final int MACRO_WINDOW = 5;
+    private static final int JITTER_WINDOW = 8;
+    private static final int JITTER_FAST_REQUIRED = 7;
 
     private int currentSlot = -1;
     private int preSwapSlot = -1;
@@ -36,6 +39,9 @@ public final class AttributeSwapDetector {
     private final double[] macroTimesMs = new double[MACRO_WINDOW];
     private int macroHead = 0;
     private int macroCount = 0;
+    private final double[] jitterTimesMs = new double[JITTER_WINDOW];
+    private int jitterHead = 0;
+    private int jitterCount = 0;
     private long lastAlertMs = -1_000_000L;
 
     /**
@@ -62,6 +68,8 @@ public final class AttributeSwapDetector {
             fastStreak = 0;
             macroCount = 0;
             macroHead = 0;
+            jitterCount = 0;
+            jitterHead = 0;
         }
 
         String alert = null;
@@ -117,6 +125,31 @@ public final class AttributeSwapDetector {
                         macroHead = 0;
                     }
                 }
+
+                // Path 3: Jittered macro (random delay added, still repeatedly faster than human round-trip)
+                jitterTimesMs[jitterHead] = totalMs;
+                jitterHead = (jitterHead + 1) % JITTER_WINDOW;
+                if (jitterCount < JITTER_WINDOW) jitterCount++;
+
+                if (alert == null && jitterCount == JITTER_WINDOW && (nowMs - lastAlertMs) >= ALERT_COOLDOWN_MS) {
+                    int fastHits = 0;
+                    double sum = 0.0;
+                    for (double v : jitterTimesMs) {
+                        sum += v;
+                        if (v <= JITTER_MAX_SWAP_MS) fastHits++;
+                    }
+                    if (fastHits >= JITTER_FAST_REQUIRED) {
+                        lastAlertMs = nowMs;
+                        alert = String.format(
+                            Locale.ROOT,
+                            "ATTR_SWAP (jittered-macro %d/%d <= %.0fms, mean=%.1fms, %d->%d->%d)",
+                            fastHits, JITTER_WINDOW, JITTER_MAX_SWAP_MS, sum / JITTER_WINDOW,
+                            preSwapSlot, activeSwapSlot, newSlot
+                        );
+                        jitterCount = 0;
+                        jitterHead = 0;
+                    }
+                }
             }
         } else if (currentSlot >= 0) {
             preSwapSlot = currentSlot;
@@ -159,5 +192,7 @@ public final class AttributeSwapDetector {
         lastCountedAttackNs = -1L;
         macroHead = 0;
         macroCount = 0;
+        jitterHead = 0;
+        jitterCount = 0;
     }
 }

@@ -19,7 +19,7 @@ from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_sco
 import onnxruntime as ort
 
 WINDOW_SIZE = 64
-NUM_FEATURES = 34
+NUM_FEATURES = 38
 
 
 class BehaviorConvGRU(nn.Module):
@@ -51,9 +51,9 @@ class BehaviorConvGRU(nn.Module):
         self.fc2 = nn.Linear(fc_hidden, 1)
 
     def forward_logits(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [B, 64, 34]
+        # x: [B, 64, 38]
         xn = torch.clamp((x - self.mean) / self.std, -10.0, 10.0)
-        xc = xn.transpose(1, 2)  # [B, 34, 64]
+        xc = xn.transpose(1, 2)  # [B, 38, 64]
         xc = self.act(self.conv1(xc))
         xc = self.act(self.conv2(xc))
         xg = xc.transpose(1, 2)  # [B, 64, C]

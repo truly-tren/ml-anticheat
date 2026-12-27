@@ -728,4 +728,37 @@ public final class AutoBanEngine {
             pendingWaveBans.size()
         );
     }
+
+    public String summarizePlayer(UUID playerId, long nowMs) {
+        if (playerId == null) return "none";
+        AutoBanConfig cfg = this.config;
+        boolean knownBanned = knownBannedIds.contains(playerId);
+        boolean pendingWave = false;
+        for (BanDecision bd : pendingWaveBans) {
+            if (playerId.equals(bd.playerId())) {
+                pendingWave = true;
+                break;
+            }
+        }
+        PlayerEvidence pe = players.get(playerId);
+        if (pe == null) {
+            return String.format(
+                Locale.ROOT,
+                "pts=0/%d esp=0 ore=0 phys=0 ml=0 bar=0 xray=0 stare=0 swap=0 latched=%s wave=%s banned=%s",
+                cfg.consensusScoreRequired, pendingWave, pendingWave, knownBanned
+            );
+        }
+        synchronized (pe) {
+            boolean inGrace = nowMs < pe.graceUntilMs;
+            return String.format(
+                Locale.ROOT,
+                "pts=%d/%d esp=%d ore=%d phys=%d ml=%d bar=%d xray=%d stare=%d swap=%d hist=%d grace=%s latched=%s wave=%s banned=%s",
+                pe.consensusScore(cfg), cfg.consensusScoreRequired,
+                pe.espAttackCount, pe.oreHitCount, pe.physicsCount,
+                pe.mlPoints, pe.baritonePoints, pe.xrayPoints,
+                pe.espStarePoints, pe.attrSwapPoints,
+                pe.history.size(), inGrace, pe.bannedLatched, pendingWave, knownBanned
+            );
+        }
+    }
 }

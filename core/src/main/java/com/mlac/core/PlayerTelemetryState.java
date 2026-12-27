@@ -219,6 +219,30 @@ public final class PlayerTelemetryState {
         float pingMs, float serverMspt,
         int evalStride
     ) {
+        return flushTick(
+            fallbackX, fallbackY, fallbackZ,
+            fallbackYaw, fallbackPitch,
+            fallbackOnGround,
+            inLiquid, onClimbable, isGliding, isVehicle,
+            sprinting, sneaking,
+            speedMod, jumpMod,
+            pingMs, serverMspt,
+            false, false, false, false,
+            evalStride
+        );
+    }
+
+    public synchronized boolean flushTick(
+        double fallbackX, double fallbackY, double fallbackZ,
+        float fallbackYaw, float fallbackPitch,
+        boolean fallbackOnGround,
+        boolean inLiquid, boolean onClimbable, boolean isGliding, boolean isVehicle,
+        boolean sprinting, boolean sneaking,
+        float speedMod, float jumpMod,
+        float pingMs, float serverMspt,
+        boolean hasLevitation, boolean hasSlowFalling, boolean inSpecialBlock, boolean hurtActive,
+        int evalStride
+    ) {
         serverTickCounter++;
 
         double curX = pendingHasPos ? pendingX : fallbackX;
@@ -325,6 +349,10 @@ public final class PlayerTelemetryState {
         ring[base + FeatureSchema.F_SERVER_MSPT] = FeatureSchema.clamp(serverMspt, 0f, 200f);
         ring[base + FeatureSchema.F_PACKET_INTERVAL_MS] = avgPacketInterval;
         ring[base + FeatureSchema.F_PACKETS_PER_TICK] = FeatureSchema.clamp(movePacketsThisTick, 0f, 10f);
+        ring[base + FeatureSchema.F_HAS_LEVITATION] = hasLevitation ? 1f : 0f;
+        ring[base + FeatureSchema.F_HAS_SLOW_FALLING] = hasSlowFalling ? 1f : 0f;
+        ring[base + FeatureSchema.F_IN_SPECIAL_BLOCK] = inSpecialBlock ? 1f : 0f;
+        ring[base + FeatureSchema.F_HURT_ACTIVE] = hurtActive ? 1f : 0f;
 
         // Advance kinematic state
         lastX = curX;
@@ -379,7 +407,7 @@ public final class PlayerTelemetryState {
     }
 
     /**
-     * Copies the chronological 64-tick window [oldest .. newest] into a fresh float[64 * 34].
+     * Copies the chronological 64-tick window [oldest .. newest] into a fresh float[64 * 38].
      */
     public synchronized float[] copyWindow() {
         float[] out = new float[FeatureSchema.WINDOW_FLOATS];

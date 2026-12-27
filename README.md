@@ -8,7 +8,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 
 | Module | Description |
 | --- | --- |
-| `core/` | Shared 64-tick × 34-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
+| `core/` | Shared 64-tick × 38-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
 | `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS and a read-only Netty `ChannelInitializeListenerHolder` packet tap. Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
 | `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`) and jar-in-jar bundled `core` + ONNX Runtime. |
 | `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), prebuilt dataset (`dataset.npz`), live + test-harness telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
@@ -16,7 +16,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 ## Features
 
 - **Async ML Behavioral Detection (`BehaviorConvGRU`):**
-  - 64-tick sliding windows with 34 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, and packet cadence.
+  - 64-tick sliding windows with 38 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, packet cadence, Levitation/Slow Falling effects, special blocks (slime/honey/cobweb/powder snow/scaffolding), and hurt/knockback state.
   - Bounded off-thread executor queue drops windows under extreme load instead of stalling the server thread.
   - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
   - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
@@ -59,10 +59,10 @@ From the repository root:
 # Run core unit tests (including ONNX vs PureJava parity check)
 gradle :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.8.jar
+# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.8.9.jar
 gradle :paper:build
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.8.jar
+# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.8.9.jar
 gradle :fabric:build
 ```
 
@@ -78,6 +78,8 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 | `/mlac status` | Show inference backend, tracked players, total inferences, dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
 | `/mlac pardon <player\|uuid>` | Unban directly from `banned-players.json` (by exact UUID or case-insensitive name, avoiding offline/hybrid UUID mismatches) and clear all anti-cheat state/evidence. |
 | `/mlac clear <player\|uuid>` | Unconditionally clear all anti-cheat state, pending wave bans, and persisted evidence for a player. |
+| `/mlac profile <player\|uuid>` | Show a player's live ping, ML window/score/buffer, active bait traps, and auto-ban evidence summary. |
+| `/mlac reload` | Reload all config files without restarting the server. |
 | `/mlac record [player] <legit\|cheat\|stop>` | Record live 64-tick telemetry windows to `recordings/<label>.jsonl` for retraining. |
 
 ## Configuration
@@ -102,9 +104,9 @@ python train.py --data dataset.npz \
   --weights-out ../core/src/main/resources/mlac/model_weights.json
 ```
 
-`trainer/dataset.npz` (12,971 windows, shape `[12971, 64, 34]`, `float32`: 8,049 legit / 4,922 cheat) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` (1,049 windows: test harness + real Wind Burst, Spear Lunge, Mace Elytra PvP, and vanilla Elytra glide gameplay) and `trainer/live_recordings/cheat.jsonl` (422 windows: test harness + real Meteor ElytraFly recordings).
+`trainer/dataset.npz` (16,271 windows, shape `[16271, 64, 38]`, `float32`: 9,849 legit / 6,422 cheat) is included directly in the repository alongside `trainer/live_recordings/legit.jsonl` (1,049 windows: test harness + real Wind Burst, Spear Lunge, Mace Elytra PvP, and vanilla Elytra glide gameplay) and `trainer/live_recordings/cheat.jsonl` (422 windows: test harness + real Meteor ElytraFly recordings). Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (0 shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.8.8` held-out test set (`n=1,991`), the model achieves `ROC-AUC = 0.999829`, `P = 0.99593`, `R = 0.97606`, and `FPR = 0.2421% (3/1239)` at threshold `0.85` (live-only purged subset `n=257`: `FPR = 0.0000% (0/188)`, `R = 0.79710 (55/69)`; PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
+`train.py` uses a blocked temporal split with a 7-window purge gap (0 shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.8.9` held-out test set (`n=2,504`), the model achieves `ROC-AUC = 0.999893`, `P = 0.99793`, `R = 0.99281`, and `FPR = 0.1306% (2/1531)` at threshold `0.85` (live-only purged subset `n=272`: `FPR = 0.0000% (0/203)`, `R = 0.89855 (62/69)`; PyTorch vs ONNX Runtime max abs diff `1.19e-07`).
 
 ## License
 

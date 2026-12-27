@@ -170,4 +170,38 @@ class CoreUnitTest {
         }
         assertFalse(st.isMlSuppressed());
     }
+
+    @Test
+    void extendedContextFeaturesPopulateWindow() {
+        ScoringConfig cfg = new ScoringConfig();
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "CtxPlayer", cfg);
+        st.onTeleportOrReset(0, 64, 0, 0, 0, 0);
+
+        for (int t = 1; t <= 64; t++) {
+            st.onMovePacket(t * 0.1, 64 + t * 0.05, 0, true, 0, 0, true, false, false, t * 50_000_000L);
+            boolean lev = (t == 64);
+            boolean slowFall = (t == 63);
+            boolean special = (t >= 62);
+            boolean hurt = (t == 64);
+            st.flushTick(
+                t * 0.1, 64 + t * 0.05, 0, 0, 0, false,
+                false, false, false, false, false, false,
+                1.0f, 0f, 40f, 12f,
+                lev, slowFall, special, hurt,
+                16
+            );
+        }
+
+        float[] win = st.copyWindow();
+        assertEquals(64 * 38, win.length);
+        assertEquals(38, FeatureSchema.NAMES.length);
+        int last = 63 * FeatureSchema.NUM_FEATURES;
+        int prev = 62 * FeatureSchema.NUM_FEATURES;
+        assertEquals(1.0f, win[last + FeatureSchema.F_HAS_LEVITATION], 1e-5f);
+        assertEquals(0.0f, win[last + FeatureSchema.F_HAS_SLOW_FALLING], 1e-5f);
+        assertEquals(1.0f, win[last + FeatureSchema.F_IN_SPECIAL_BLOCK], 1e-5f);
+        assertEquals(1.0f, win[last + FeatureSchema.F_HURT_ACTIVE], 1e-5f);
+        assertEquals(1.0f, win[prev + FeatureSchema.F_HAS_SLOW_FALLING], 1e-5f);
+        assertEquals(0.0f, win[prev + FeatureSchema.F_HURT_ACTIVE], 1e-5f);
+    }
 }
