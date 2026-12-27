@@ -2,6 +2,7 @@ package com.mlac.core;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class HoneypotUnitTest {
@@ -56,5 +57,85 @@ class HoneypotUnitTest {
         assertTrue(caught.alertDetail().contains("HONEYPOT:XRAY"));
         assertEquals(1, caught.positionsToRestore().size());
         assertEquals(0, trap.activeCount());
+    }
+
+    @Test
+    void multiBlockVeinCountsOnceAndRestoresWholeCluster() {
+        HoneypotOreTrap trap = new HoneypotOreTrap();
+        long now = 3_000_000L;
+
+        List<int[]> vein = List.of(
+            new int[]{20, -40, 20},
+            new int[]{21, -40, 20},
+            new int[]{20, -41, 20},
+            new int[]{21, -41, 20}
+        );
+        trap.recordPlacedVein(vein, "deepslate_iron_ore", now, true, 0.0, 0.0, 0.0, 1.0);
+        assertEquals(1, trap.activeCount());
+        assertEquals(4, trap.activeBlockCount());
+
+        // Direct hit on one block flags ONCE and restores all 4 blocks in the vein
+        var hit = trap.onStartBreak(21, -40, 20);
+        assertNotNull(hit.alertDetail());
+        assertTrue(hit.alertDetail().contains("SUSPECT"));
+        assertTrue(hit.alertDetail().contains("4b"));
+        assertEquals(4, hit.positionsToRestore().size());
+        assertEquals(1, trap.getTotalHits());
+        assertEquals(0, trap.activeCount());
+
+        // Mining another coordinate from the already-cleared vein never double-counts
+        var second = trap.onStartBreak(20, -41, 20);
+        assertNull(second.alertDetail());
+        assertEquals(1, trap.getTotalHits());
+    }
+
+    @Test
+    void adaptsOreFamilyToPlayerMiningDimensionAndYLevel() {
+        HoneypotOreTrap trap = new HoneypotOreTrap();
+        long now = 4_000_000L;
+
+        // Player heavily mining iron at Y=10 -> bait selection strongly favors iron
+        for (int i = 0; i < 10; i++) {
+            trap.recordMinedOre("iron", now + i * 1_000L);
+        }
+        int ironCount = 0;
+        for (int s = 0; s < 100; s++) {
+            String pick = trap.pickOreFamily(false, 10, 1000L + s * 7919L, now + 20_000L);
+            if ("iron".equals(pick)) ironCount++;
+        }
+        assertTrue(ironCount >= 60, "Expected iron miner baits to heavily favor iron, got " + ironCount + "/100");
+
+        // At Y=40 overworld, diamond must never spawn (vanilla distribution)
+        for (int s = 0; s < 100; s++) {
+            assertNotEquals("diamond", trap.pickOreFamily(false, 40, s * 131L, now + 20_000L));
+        }
+
+        // In Nether at Y=15, only Nether ores spawn
+        for (int s = 0; s < 50; s++) {
+            String nPick = trap.pickOreFamily(true, 15, s * 97L, now + 20_000L);
+            assertTrue(
+                nPick.equals("ancient_debris") || nPick.equals("nether_gold") || nPick.equals("nether_quartz"),
+                "Unexpected Nether bait ore: " + nPick
+            );
+        }
+    }
+
+    @Test
+    void scattersMultipleVeinsAndTracksSeededChunks() {
+        HoneypotOreTrap trap = new HoneypotOreTrap();
+        long now = 5_000_000L;
+
+        trap.recordPlacedVein(List.of(new int[]{20, -30, 0}), "deepslate_diamond_ore", now, true, 0, 0, 0, 1);
+        assertTrue(trap.isTooCloseToExistingVein(25, -30, 0));
+        assertFalse(trap.isTooCloseToExistingVein(36, -30, 0));
+
+        assertFalse(trap.hasSeededChunk(2, 3));
+        trap.markChunkSeeded(2, 3);
+        assertTrue(trap.hasSeededChunk(2, 3));
+
+        // Chunk packet injection rejects too-close chunks (<20b) and already-seeded chunks
+        assertFalse(trap.canInjectChunk(0, 0, 8.0, -40.0, 8.0));
+        assertFalse(trap.canInjectChunk(2, 3, 0.0, -40.0, 0.0));
+        assertTrue(trap.canInjectChunk(4, 0, 0.0, -40.0, 0.0));
     }
 }

@@ -579,6 +579,21 @@ public final class MlAntiCheatFabric implements ModInitializer {
         }
     }
 
+    public static String oreFamilyForBlock(BlockState bs) {
+        if (bs.is(Blocks.DIAMOND_ORE) || bs.is(Blocks.DEEPSLATE_DIAMOND_ORE)) return "diamond";
+        if (bs.is(Blocks.IRON_ORE) || bs.is(Blocks.DEEPSLATE_IRON_ORE)) return "iron";
+        if (bs.is(Blocks.GOLD_ORE) || bs.is(Blocks.DEEPSLATE_GOLD_ORE)) return "gold";
+        if (bs.is(Blocks.REDSTONE_ORE) || bs.is(Blocks.DEEPSLATE_REDSTONE_ORE)) return "redstone";
+        if (bs.is(Blocks.LAPIS_ORE) || bs.is(Blocks.DEEPSLATE_LAPIS_ORE)) return "lapis";
+        if (bs.is(Blocks.COPPER_ORE) || bs.is(Blocks.DEEPSLATE_COPPER_ORE)) return "copper";
+        if (bs.is(Blocks.EMERALD_ORE) || bs.is(Blocks.DEEPSLATE_EMERALD_ORE)) return "emerald";
+        if (bs.is(Blocks.COAL_ORE) || bs.is(Blocks.DEEPSLATE_COAL_ORE)) return "coal";
+        if (bs.is(Blocks.ANCIENT_DEBRIS)) return "ancient_debris";
+        if (bs.is(Blocks.NETHER_GOLD_ORE)) return "nether_gold";
+        if (bs.is(Blocks.NETHER_QUARTZ_ORE)) return "nether_quartz";
+        return null;
+    }
+
     private static void tickHoneypotEsp(ServerPlayer sp, ServerLevel level, HoneypotEspTrap trap, long nowMs, float pingMs, float mspt, boolean skipBait) {
         int expiredId = trap.pollExpired(nowMs);
         if (expiredId >= 0) {

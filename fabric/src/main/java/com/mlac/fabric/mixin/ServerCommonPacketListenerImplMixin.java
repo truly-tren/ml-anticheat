@@ -2,12 +2,14 @@ package com.mlac.fabric.mixin;
 
 import com.mlac.core.AsyncAntiCheatEngine;
 import com.mlac.core.PlayerTelemetryState;
+import com.mlac.fabric.ChunkBaitInjector;
 import com.mlac.fabric.MlAntiCheatFabric;
 import io.netty.channel.ChannelFutureListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
@@ -16,6 +18,7 @@ import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -35,6 +38,18 @@ public abstract class ServerCommonPacketListenerImplMixin {
         if (st != null) {
             st.getRttTracker().onPong(packet.getId(), System.nanoTime());
         }
+    }
+
+    @ModifyVariable(method = "send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;)V", at = @At("HEAD"), argsOnly = true)
+    private Packet<?> mlac$injectChunkBait(Packet<?> packet) {
+        if (!(packet instanceof ClientboundLevelChunkWithLightPacket chunkPkt)) return packet;
+        if (!((Object) this instanceof ServerGamePacketListenerImpl game)) return packet;
+        ServerPlayer sp = game.player;
+        if (sp == null) return packet;
+        AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
+        if (engine == null) return packet;
+        PlayerTelemetryState st = engine.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
+        return ChunkBaitInjector.maybeInject(chunkPkt, sp, st.getHoneypotTrap(), System.currentTimeMillis());
     }
 
     @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;)V", at = @At("HEAD"))

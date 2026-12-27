@@ -147,6 +147,12 @@ public abstract class ServerGamePacketListenerImplMixin {
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
             }
 
+            // Track player's actual mined ore preference so bait veins adapt naturally
+            String oreFamily = MlAntiCheatFabric.oreFamilyForBlock(bs);
+            if (oreFamily != null) {
+                st.getHoneypotTrap().recordMinedOre(oreFamily, nowMs);
+            }
+
             // X-Ray hidden-vein behavioral specialist
             MiningBehaviorTracker.BlockClass bcls = mlac$classifyBlock(bs);
             if (bcls != MiningBehaviorTracker.BlockClass.OTHER) {
@@ -159,9 +165,6 @@ public abstract class ServerGamePacketListenerImplMixin {
                     float mspt = level.getServer().getCurrentSmoothedTickTime();
                     MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), xrayAlert, ping, mspt);
                     MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.XRAY_HEURISTIC, xrayAlert, ping, mspt);
-                }
-                if (bcls == MiningBehaviorTracker.BlockClass.STONE_FILLER) {
-                    mlac$maybePlaceHoneypotOre(player, level, st.getHoneypotTrap(), nowMs);
                 }
             }
         } else if (action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) {
@@ -320,48 +323,5 @@ public abstract class ServerGamePacketListenerImplMixin {
             }
         }
         return true;
-    }
-
-    private static void mlac$maybePlaceHoneypotOre(ServerPlayer sp, ServerLevel level, HoneypotOreTrap trap, long nowMs) {
-        boolean isNether = level.dimension() == net.minecraft.world.level.Level.NETHER;
-        double py = sp.getY();
-        if (isNether ? py > 64.0 : py > 32.0) return;
-        if (!trap.canPlace(nowMs, sp.getX(), py, sp.getZ())) return;
-
-        double yawRad = Math.toRadians(sp.getYRot());
-        double rightX = Math.cos(yawRad);
-        double rightZ = Math.sin(yawRad);
-        double fwdX = -Math.sin(yawRad);
-        double fwdZ = Math.cos(yawRad);
-        int baseSeed = (int) (nowMs ^ sp.getUUID().hashCode());
-        int[][] patterns = {
-            {5, 4, 0}, {-5, 4, 0}, {6, 3, -1}, {-6, 3, 1}, {4, 5, 1}, {-4, 5, -1}, {7, 3, 0}, {-7, 3, 0}
-        };
-        for (int i = 0; i < patterns.length; i++) {
-            int[] p = patterns[(Math.abs(baseSeed) + i) % patterns.length];
-            int cx = (int) Math.floor(sp.getX() + rightX * p[0] + fwdX * p[1]);
-            int cy = (int) Math.floor(py + 1.0 + p[2]);
-            int cz = (int) Math.floor(sp.getZ() + rightZ * p[0] + fwdZ * p[1]);
-            BlockPos cand = new BlockPos(cx, cy, cz);
-            BlockState state = level.getBlockState(cand);
-            if (mlac$classifyBlock(state) != MiningBehaviorTracker.BlockClass.STONE_FILLER) continue;
-            if (!mlac$isFullyHidden(level, cand)) continue;
-
-            BlockState fakeOre;
-            String oreName;
-            if (isNether) {
-                fakeOre = Blocks.ANCIENT_DEBRIS.defaultBlockState();
-                oreName = "ancient_debris";
-            } else if (cy < 0) {
-                fakeOre = Blocks.DEEPSLATE_DIAMOND_ORE.defaultBlockState();
-                oreName = "deepslate_diamond_ore";
-            } else {
-                fakeOre = Blocks.DIAMOND_ORE.defaultBlockState();
-                oreName = "diamond_ore";
-            }
-            sp.connection.send(new ClientboundBlockUpdatePacket(cand, fakeOre));
-            trap.recordPlaced(cx, cy, cz, oreName, nowMs, sp.getX(), sp.getZ(), fwdX, fwdZ);
-            return;
-        }
     }
 }

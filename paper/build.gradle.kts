@@ -13,8 +13,10 @@ dependencies {
 }
 
 tasks.processResources {
+    val modVer = project.version.toString()
+    inputs.property("version", modVer)
     filesMatching("paper-plugin.yml") {
-        expand("version" to project.version)
+        expand("version" to modVer)
     }
 }
 

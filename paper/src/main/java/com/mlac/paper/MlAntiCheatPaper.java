@@ -42,6 +42,7 @@ import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
@@ -402,7 +403,17 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             @Override
             public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
                 try {
-                    if (msg instanceof ClientboundSetEntityMotionPacket
+                    if (msg instanceof ClientboundLevelChunkWithLightPacket chunkPkt) {
+                        PacketListener listener = null;
+                        if (ctx.pipeline().get("packet_handler") instanceof Connection conn) {
+                            listener = conn.getPacketListener();
+                        }
+                        if (listener instanceof ServerGamePacketListenerImpl game && game.player != null) {
+                            ServerPlayer sp = game.player;
+                            PlayerTelemetryState st = engine.getOrCreate(sp.getUUID(), sp.getGameProfile().name());
+                            msg = ChunkBaitInjector.maybeInject(chunkPkt, sp, st.getHoneypotTrap(), System.currentTimeMillis());
+                        }
+                    } else if (msg instanceof ClientboundSetEntityMotionPacket
                         || msg instanceof ClientboundAddEntityMotionPacket
                         || msg instanceof ClientboundExplodePacket) {
                         PacketListener listener = null;
@@ -567,6 +578,12 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
                     }
 
+                    // Track player's actual mined ore preference so bait veins adapt naturally
+                    String oreFamily = oreFamilyForBlock(bs);
+                    if (oreFamily != null) {
+                        st.getHoneypotTrap().recordMinedOre(oreFamily, nowMs);
+                    }
+
                     // Record block class & exposure at START for X-Ray hidden-vein specialist
                     MiningBehaviorTracker.BlockClass bcls = classifyBlock(bs);
                     if (bcls != MiningBehaviorTracker.BlockClass.OTHER) {
@@ -579,9 +596,6 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                             float mspt = level.getServer().getCurrentSmoothedTickTime();
                             emitPhysicsAlert(sp.getGameProfile().name(), xrayAlert, ping, mspt);
                             recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.XRAY_HEURISTIC, xrayAlert, ping, mspt);
-                        }
-                        if (bcls == MiningBehaviorTracker.BlockClass.STONE_FILLER) {
-                            maybePlaceHoneypotOre(sp, level, st.getHoneypotTrap(), nowMs);
                         }
                     }
                 });
@@ -985,48 +999,19 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         return true;
     }
 
-    private static void maybePlaceHoneypotOre(ServerPlayer sp, ServerLevel level, HoneypotOreTrap trap, long nowMs) {
-        boolean isNether = level.dimension() == net.minecraft.world.level.Level.NETHER;
-        double py = sp.getY();
-        if (isNether ? py > 64.0 : py > 32.0) return;
-        if (!trap.canPlace(nowMs, sp.getX(), py, sp.getZ())) return;
-
-        // Pick a diagonal/side offset off the straight tunnel line so X-Rayers see and steer into it
-        double yawRad = Math.toRadians(sp.getYRot());
-        double rightX = Math.cos(yawRad);
-        double rightZ = Math.sin(yawRad);
-        double fwdX = -Math.sin(yawRad);
-        double fwdZ = Math.cos(yawRad);
-        int baseSeed = (int) (nowMs ^ sp.getUUID().hashCode());
-        int[][] patterns = {
-            {5, 4, 0}, {-5, 4, 0}, {6, 3, -1}, {-6, 3, 1}, {4, 5, 1}, {-4, 5, -1}, {7, 3, 0}, {-7, 3, 0}
-        };
-        for (int i = 0; i < patterns.length; i++) {
-            int[] p = patterns[(Math.abs(baseSeed) + i) % patterns.length];
-            int cx = (int) Math.floor(sp.getX() + rightX * p[0] + fwdX * p[1]);
-            int cy = (int) Math.floor(py + 1.0 + p[2]);
-            int cz = (int) Math.floor(sp.getZ() + rightZ * p[0] + fwdZ * p[1]);
-            BlockPos cand = new BlockPos(cx, cy, cz);
-            BlockState state = level.getBlockState(cand);
-            if (classifyBlock(state) != MiningBehaviorTracker.BlockClass.STONE_FILLER) continue;
-            if (!isBlockFullyHidden(level, cand)) continue;
-
-            BlockState fakeOre;
-            String oreName;
-            if (isNether) {
-                fakeOre = Blocks.ANCIENT_DEBRIS.defaultBlockState();
-                oreName = "ancient_debris";
-            } else if (cy < 0) {
-                fakeOre = Blocks.DEEPSLATE_DIAMOND_ORE.defaultBlockState();
-                oreName = "deepslate_diamond_ore";
-            } else {
-                fakeOre = Blocks.DIAMOND_ORE.defaultBlockState();
-                oreName = "diamond_ore";
-            }
-            sp.connection.send(new ClientboundBlockUpdatePacket(cand, fakeOre));
-            trap.recordPlaced(cx, cy, cz, oreName, nowMs, sp.getX(), sp.getZ(), fwdX, fwdZ);
-            return;
-        }
+    private static String oreFamilyForBlock(BlockState bs) {
+        if (bs.is(Blocks.DIAMOND_ORE) || bs.is(Blocks.DEEPSLATE_DIAMOND_ORE)) return "diamond";
+        if (bs.is(Blocks.IRON_ORE) || bs.is(Blocks.DEEPSLATE_IRON_ORE)) return "iron";
+        if (bs.is(Blocks.GOLD_ORE) || bs.is(Blocks.DEEPSLATE_GOLD_ORE)) return "gold";
+        if (bs.is(Blocks.REDSTONE_ORE) || bs.is(Blocks.DEEPSLATE_REDSTONE_ORE)) return "redstone";
+        if (bs.is(Blocks.LAPIS_ORE) || bs.is(Blocks.DEEPSLATE_LAPIS_ORE)) return "lapis";
+        if (bs.is(Blocks.COPPER_ORE) || bs.is(Blocks.DEEPSLATE_COPPER_ORE)) return "copper";
+        if (bs.is(Blocks.EMERALD_ORE) || bs.is(Blocks.DEEPSLATE_EMERALD_ORE)) return "emerald";
+        if (bs.is(Blocks.COAL_ORE) || bs.is(Blocks.DEEPSLATE_COAL_ORE)) return "coal";
+        if (bs.is(Blocks.ANCIENT_DEBRIS)) return "ancient_debris";
+        if (bs.is(Blocks.NETHER_GOLD_ORE)) return "nether_gold";
+        if (bs.is(Blocks.NETHER_QUARTZ_ORE)) return "nether_quartz";
+        return null;
     }
 
     private int setRecording(org.bukkit.command.CommandSender sender, Player target, String mode) {
