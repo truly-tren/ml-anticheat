@@ -164,12 +164,13 @@ class PhysicsUnitTest {
         assertNull(ps.checkReach(cfg, 4.48f, 4f, t + 5_000L, 3.0f));
         assertNull(ps.checkReach(cfg, 4.29f, 3f, t + 8_000L, 3.0f));
 
-        // Even without any launch packet, a steep Mace dive (dy = -1.8 b/t) must tolerate 4.48b
+        // Even without any launch packet, a steep Mace dive (dy = -1.8 b/t) must tolerate 5.01b
         PhysicsState diver = new PhysicsState();
         diver.reset(0, 100, 0, 0);
         diver.tick(cfg, 0, 98.2, 0, false, false, false, false, false, false, false, false, false, -1, -1, false, 4f, 4f, t);
         assertNull(diver.checkReach(cfg, 4.48f, 4f, t + 100L, 3.0f));
-        assertNotNull(diver.checkReach(cfg, 5.20f, 4f, t + 2_500L, 3.0f));
+        assertNull(diver.checkReach(cfg, 5.01f, 3f, t + 200L, 3.0f));
+        assertNotNull(diver.checkReach(cfg, 5.60f, 4f, t + 2_500L, 3.0f));
 
         // Flat ground normal combat must still enforce 4.10b strictly
         PhysicsState flat = new PhysicsState();

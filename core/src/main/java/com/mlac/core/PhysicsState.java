@@ -18,6 +18,7 @@ public final class PhysicsState {
     private volatile boolean leftGroundAfterLaunch = false;
     private int exemptTailTicks = 0;
     private volatile double lastDy = 0.0;
+    private volatile double lastHorizSpeed = 0.0;
     private double prevDy = 0.0;
 
     // NoFall state
@@ -64,6 +65,7 @@ public final class PhysicsState {
         this.launchGraceCapTicks = 0;
         this.leftGroundAfterLaunch = false;
         this.lastDy = 0.0;
+        this.lastHorizSpeed = 0.0;
         this.prevDy = 0.0;
         this.trackedFallDist = 0.0;
         this.noFallSpoofTicks = 0;
@@ -249,6 +251,7 @@ public final class PhysicsState {
         updateLastPos(x, y, z);
         this.prevDy = this.lastDy;
         this.lastDy = dy;
+        this.lastHorizSpeed = horizSpeed;
 
         if (hurtActive) {
             knockbackGraceTicks = 18;
@@ -430,12 +433,14 @@ public final class PhysicsState {
         if (!cfg.enabled || !cfg.reachEnabled) return null;
         float baseLimit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
         float extra = Math.max(0f, allowedBaseReach - 3.0f);
-        boolean launchActive = knockbackGraceTicks > 0 || launchGraceCapTicks > 0;
+        boolean launchActive = knockbackGraceTicks > 0 || launchGraceCapTicks > 0 || exemptTailTicks > 0;
         float launchMargin = launchActive ? 0.85f : 0f;
-        float fallMargin = lastDy < -0.60 ? (float) Math.min(0.65, (-lastDy - 0.60) * 0.40) : 0f;
+        double speed3d = Math.sqrt(lastHorizSpeed * lastHorizSpeed + lastDy * lastDy);
+        // 1-tick relative motion margin only when genuinely moving faster than sprint-jump (0.55 b/t)
+        float speedMargin = speed3d > 0.55 ? (float) Math.min(1.65, speed3d - 0.55) : 0f;
         float motionMargin = launchActive
-            ? Math.min(1.15f, launchMargin + fallMargin * 0.5f)
-            : fallMargin;
+            ? Math.min(1.85f, Math.max(launchMargin, speedMargin) + Math.min(launchMargin, speedMargin) * 0.25f)
+            : speedMargin;
         float limit = baseLimit + extra + motionMargin;
         if (eyeToBoxDist > limit && (nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
             lastReachAlertMs = nowMs;
