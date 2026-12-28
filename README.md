@@ -60,12 +60,12 @@ From the repository root:
 # Run core unit tests (61 tests, including ONNX vs PureJava & batch parity, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
 ./gradlew :core:test
 
-# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.6.jar
-# and slim Paper JAR (~603 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.6-slim.jar
+# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.7.jar
+# and slim Paper JAR (~603 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.7-slim.jar
 ./gradlew :paper:shadowJar :paper:slimJar
 
-# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.6.jar
-# and slim Fabric JAR (~1.0 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.6-slim.jar
+# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.7.jar
+# and slim Fabric JAR (~1.0 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.7-slim.jar
 ./gradlew :fabric:build
 ```
 
@@ -116,13 +116,14 @@ python eval_jitter.py --data dataset.npz --onnx ../core/src/main/resources/mlac/
 
 Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.6` model (`thr=0.85`):
-- **Overall held-out (`n=3,139`):** `ROC-AUC = 0.999121`, `P = 99.70%`, `R = 96.33%`, `FPR = 0.143% (3/2,103)` (`0.095%` at `thr=0.90`).
-- **Live-only held-out (`n=907`):** `ROC-AUC = 0.994027`, `P = 100.00%`, `R = 81.06%`, `FPR = 0.000% (0/775)`.
-- **Live per-profile highlights:** `live_legit_makarsbeast_pvp` `0/390` FPR (`0.77%` under `high_jitter`/`extreme_spike`), `live_legit_trulyn_v2` / `trulyn` / `elytra_glide` / `elytra_mace` `0.00%` across all jitter tiers, `live_cheat_killaura` `33/33` (`96.97%` `high_jitter`, `93.94%` `extreme_spike`), `live_cheat_velocity` `10/10` (`100%` `high_jitter`, `90.00%` `extreme_spike`), `live_cheat_boat_fly` `20/20` across all tiers, and `live_cheat_elytra_fly` `44/69 (63.77%)`.
-- **Parity:** PyTorch vs ONNX Runtime max abs diff `1.19e-07`.
+`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.7` model (`thr=0.85`):
+- **Overall held-out (`n=3,686`):** `ROC-AUC = 0.997283`, `P = 99.57%`, `R = 97.90%`, `FPR = 0.200% (5/2,497)` (`0.160%` at `thr=0.90`).
+- **Synthetic held-out (`n=2,794`):** `ROC-AUC = 0.999999`, `P = 99.81%`, `R = 100.00%`, `FPR = 0.115% (2/1,737)`.
+- **Live-only held-out (`n=892`):** `ROC-AUC = 0.965500`, `P = 97.27%`, `R = 81.06%`, `FPR = 0.395% (3/760)` (`0.000% (0/760)` under `high_jitter` and `extreme_spike`).
+- **Intense synthetic stress suite (`n=2,800` legit + `2,400` cheat across `0–200%` sens, controller/cinematic aim, intense PvP, spear charge, and high ping):** `ROC-AUC = 0.99565`, `P = 100.00%`, `R = 93.54%`, `FPR = 0.000% (0/2,800)`.
+- **Parity:** PyTorch vs ONNX Runtime max abs diff `9.65e-08`; ONNX vs PureJava max abs diff `6.73e-08`; ONNX dynamic batch vs single max abs diff `0.0`.
 
-### Performance & Integration Benchmark (`v1.9.6`, Paper `26.4.1`)
+### Performance & Integration Benchmark (`v1.9.7`, Paper & Fabric `26.4.1`)
 - **ONNX Runtime throughput (dynamic batching, `batchMaxSize=32, batchWaitMs=0`):**
   - Raw Java `OnnxInferenceEngine` (1 intra-op thread): `14.6k win/s` (`68.6 µs/win`) at `batch=1` → **`21.1k win/s` (`47.3 µs/win`, +45%)** at `batch=32` (exact `0.0` batch-vs-single parity).
   - End-to-end `AsyncAntiCheatEngine` bursts (10 waves, 2 workers, `queue-capacity: 1024`): **50 players** `32.8ms → 16.5ms` (**1.99×**), **100 players** `43.4ms → 32.3ms` (**1.34×**), **250 players** `107.3ms → 74.3ms` (**1.44×**), **500 players** `204.2ms → 141.7ms` (**1.44×**, `35.3k win/s`), reducing JNI calls from `5,000` to `169` (~29.6× fewer).
