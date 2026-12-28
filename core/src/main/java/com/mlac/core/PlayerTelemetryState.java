@@ -120,7 +120,7 @@ public final class PlayerTelemetryState {
         }
         lastMovePacketNs = nowNs;
         movePacketsThisTick++;
-        physics.recordMovePacketTime(nowNs / 1_000_000L);
+        physics.recordMovePacketTime(System.currentTimeMillis());
 
         if (hasPos) {
             pendingX = x;

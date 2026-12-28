@@ -153,13 +153,17 @@ def apply_synthetic_jitter(
     return out
 
 
-def predict_onnx(sess: ort.InferenceSession, X: np.ndarray, batch_size: int = 256) -> np.ndarray:
+def predict_onnx(sess: ort.InferenceSession, X: np.ndarray, batch_size: int = 64) -> np.ndarray:
     probs = np.empty(len(X), dtype=np.float32)
+    in_shape = sess.get_inputs()[0].shape
+    dynamic = isinstance(in_shape[0], str) or in_shape[0] is None or in_shape[0] <= 0
     for start in range(0, len(X), batch_size):
         chunk = X[start:start + batch_size]
-        # model.onnx was exported with static batch=1, so run per-sample
-        for j in range(len(chunk)):
-            probs[start + j] = float(sess.run(None, {"input": chunk[j:j + 1]})[0][0][0])
+        if dynamic:
+            probs[start:start + len(chunk)] = sess.run(None, {"input": chunk})[0][:, 0]
+        else:
+            for j in range(len(chunk)):
+                probs[start + j] = float(sess.run(None, {"input": chunk[j:j + 1]})[0][0][0])
     return probs
 
 

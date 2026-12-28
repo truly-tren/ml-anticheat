@@ -64,6 +64,19 @@ class CoreUnitTest {
         float offGridErr = gcd.updateYaw(step * 3.5f);
         assertTrue(onGridErr < 0.08f, "Expected low GCD error on-grid, got " + onGridErr);
         assertTrue(offGridErr > 0.25f, "Expected elevated GCD error off-grid, got " + offGridErr);
+
+        // Verify full sensitivity range (including ultra-low 0.01-0.04 deg) stays clean on-grid
+        // while still flagging off-grid snaps accurately
+        for (float s : new float[]{0.01f, 0.02f, 0.04f, 0.08f, 0.15f, 0.30f, 0.80f, 1.20f}) {
+            GcdTracker t = new GcdTracker();
+            for (int i = 0; i < 40; i++) {
+                t.updateYaw(s * ((i % 5) + 1));
+            }
+            float onErr = t.updateYaw(s * 3);
+            float offErr = t.updateYaw(s * 3.5f);
+            assertTrue(onErr < 0.08f, "On-grid GCD error too high for sens=" + s + ": " + onErr);
+            assertTrue(offErr > 0.25f, "Off-grid GCD error too low for sens=" + s + ": " + offErr);
+        }
     }
 
     @Test

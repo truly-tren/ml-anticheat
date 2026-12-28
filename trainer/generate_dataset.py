@@ -90,10 +90,29 @@ def apply_network(w: np.ndarray, rng: np.random.Generator, ping_lo: float, ping_
     w[:, F_PKTS_TICK] = pkts_tick
 
 
+def mc_sens_to_gcd(sens_pct: float) -> float:
+    """Exact Minecraft mouse sensitivity (0..200%) -> yaw/pitch angular step in degrees."""
+    s = sens_pct / 200.0
+    f = s * 0.6 + 0.2
+    return float(f * f * f * 8.0 * 0.15)
+
+
+def sample_sens_step(rng: np.random.Generator) -> float:
+    """Sample realistic mouse sensitivity steps across the full 0-200% MC range."""
+    r = rng.random()
+    if r < 0.18:
+        return mc_sens_to_gcd(float(rng.uniform(0.0, 28.0)))     # ultra-low (0.01 - 0.06 deg)
+    if r < 0.78:
+        return mc_sens_to_gcd(float(rng.uniform(28.0, 125.0)))   # normal (0.06 - 0.85 deg)
+    return mc_sens_to_gcd(float(rng.uniform(125.0, 200.0)))      # high/extreme (0.85 - 3.29 deg)
+
+
 def human_rotation(w: np.ndarray, rng: np.random.Generator, sens_step: float, chaos: float = 1.0) -> None:
-    """Realistic quantized mouse movement with low GCD error and natural acceleration/deceleration."""
-    yaw_counts = rng.normal(0.0, 6.0 * chaos, WINDOW_SIZE)
-    pitch_counts = rng.normal(0.0, 3.0 * chaos, WINDOW_SIZE)
+    """Realistic quantized mouse movement with sensitivity-aware GCD error and natural inertia."""
+    # Scale raw counts inversely for extreme sensitivities so real turning speed stays human-like
+    count_scale = float(np.clip(0.15 / max(sens_step, 0.015), 0.25, 9.0))
+    yaw_counts = rng.normal(0.0, 6.0 * chaos * count_scale, WINDOW_SIZE)
+    pitch_counts = rng.normal(0.0, 3.0 * chaos * count_scale, WINDOW_SIZE)
     # Smooth slightly for human hand inertia
     kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
     yaw_counts = np.round(np.convolve(yaw_counts, kernel, mode="same"))
@@ -101,9 +120,13 @@ def human_rotation(w: np.ndarray, rng: np.random.Generator, sens_step: float, ch
 
     w[:, F_DYAW] = np.clip(yaw_counts * sens_step, -180.0, 180.0)
     w[:, F_DPITCH] = np.clip(pitch_counts * sens_step, -180.0, 180.0)
-    # Real human mouse produces tiny floating-point rounding GCD error (<0.08 mostly)
-    w[:, F_GCD_YAW] = np.clip(np.abs(rng.normal(0.015, 0.025, WINDOW_SIZE)), 0.0, 0.14)
-    w[:, F_GCD_PITCH] = np.clip(np.abs(rng.normal(0.015, 0.025, WINDOW_SIZE)), 0.0, 0.14)
+    # Float rounding / extreme sens causes slightly broader GCD error tails than mid sens
+    if sens_step < 0.055 or sens_step > 0.80:
+        base_err, hi_err = 0.045, 0.24
+    else:
+        base_err, hi_err = 0.015, 0.14
+    w[:, F_GCD_YAW] = np.clip(np.abs(rng.normal(base_err, 0.03, WINDOW_SIZE)), 0.0, hi_err)
+    w[:, F_GCD_PITCH] = np.clip(np.abs(rng.normal(base_err, 0.03, WINDOW_SIZE)), 0.0, hi_err)
 
 
 def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
@@ -113,7 +136,7 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     w[:, F_ATK_INT] = 40.0
     w[:, F_BRK_CAD] = 40.0
 
-    sens_step = float(rng.choice([0.075, 0.105, 0.15, 0.225, 0.30, 0.45]))
+    sens_step = sample_sens_step(rng)
     heading = rng.uniform(-np.pi, np.pi)
 
     if profile == "walk_sprint_jump":
@@ -265,38 +288,40 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         apply_network(w, rng, 15.0, 150.0, jitter_scale=1.0)
 
     elif profile == "chaotic_mouse_flicks":
-        # Wild fast human flicks (high vel/accel/jerk!) but strictly on-grid GCD and organic overshoot
+        # Wild fast human flicks (high vel/accel/jerk!) — both combat and non-combat turn-arounds
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
         for t in range(WINDOW_SIZE):
             sp = rng.uniform(0.18, 0.30)
             w[t, F_DX] = np.cos(heading + 0.05 * np.sin(t / 4.0)) * sp
             w[t, F_DZ] = np.sin(heading + 0.05 * np.sin(t / 4.0)) * sp
-        human_rotation(w, rng, sens_step, chaos=2.2)
-        # Inject 2-5 big organic flicks with deceleration tails
-        for _ in range(int(rng.integers(2, 6))):
+        human_rotation(w, rng, sens_step, chaos=2.0)
+        # Inject 1-6 big organic flicks (up to 170 deg turn-around) with deceleration & overshoot tails
+        for _ in range(int(rng.integers(1, 7))):
             idx = int(rng.integers(3, WINDOW_SIZE - 4))
-            mag_y = float(rng.choice([-1.0, 1.0]) * rng.uniform(25.0, 110.0))
-            mag_p = float(rng.uniform(-35.0, 35.0))
-            mag_y = round(mag_y / sens_step) * sens_step
-            mag_p = round(mag_p / sens_step) * sens_step
+            mag_y = float(rng.choice([-1.0, 1.0]) * rng.uniform(25.0, 170.0))
+            mag_p = float(rng.uniform(-45.0, 45.0))
+            mag_y = round(mag_y / max(sens_step, 1e-4)) * sens_step
+            mag_p = round(mag_p / max(sens_step, 1e-4)) * sens_step
             w[idx, F_DYAW] = np.clip(mag_y * 0.65, -180.0, 180.0)
             w[idx + 1, F_DYAW] = np.clip(mag_y * 0.25, -180.0, 180.0)
             w[idx + 2, F_DYAW] = np.clip(-mag_y * 0.08, -180.0, 180.0)  # human overshoot correction
             w[idx, F_DPITCH] = np.clip(mag_p * 0.7, -180.0, 180.0)
             w[idx + 1, F_DPITCH] = np.clip(mag_p * 0.3, -180.0, 180.0)
-            w[idx:idx + 3, F_GCD_YAW] = rng.uniform(0.0, 0.08, 3)
-            w[idx:idx + 3, F_GCD_PITCH] = rng.uniform(0.0, 0.08, 3)
-        # Occasional legit attacks with realistic human angle error
-        last_atk = -20
-        for t in range(WINDOW_SIZE):
-            if t - last_atk >= int(rng.integers(9, 17)) and rng.random() < 0.35:
-                w[t, F_ATK] = 1.0
-                w[t, F_TDIST] = rng.uniform(1.8, 3.2)
-                w[t, F_TANG] = rng.uniform(3.5, 22.0)
-                last_atk = t
-            w[t, F_ATK_INT] = float(min(40, t - last_atk))
-        apply_network(w, rng, 15.0, 180.0, jitter_scale=1.2)
+            hi = 0.22 if (sens_step < 0.055 or sens_step > 0.80) else 0.12
+            w[idx:idx + 3, F_GCD_YAW] = rng.uniform(0.0, hi, 3)
+            w[idx:idx + 3, F_GCD_PITCH] = rng.uniform(0.0, hi, 3)
+        # Half non-combat turn-arounds, half occasional legit attacks with realistic human angle error
+        if rng.random() < 0.50:
+            last_atk = -20
+            for t in range(WINDOW_SIZE):
+                if t - last_atk >= int(rng.integers(9, 17)) and rng.random() < 0.35:
+                    w[t, F_ATK] = 1.0
+                    w[t, F_TDIST] = rng.uniform(1.8, 3.2)
+                    w[t, F_TANG] = rng.uniform(3.5, 22.0)
+                    last_atk = t
+                w[t, F_ATK_INT] = float(min(40, t - last_atk))
+        apply_network(w, rng, 15.0, 220.0, jitter_scale=1.25)
 
     elif profile == "ice_soul_speed_movement":
         # Minecraft Wiki mechanics: Soul Speed I-III (1.405x-1.615x), Blue/Packed Ice slipperiness (0.989/0.985),
@@ -571,6 +596,103 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                     kb_left -= 1
         apply_network(w, rng, 15.0, 190.0, jitter_scale=1.3)
 
+    elif profile == "intense_pvp_advanced":
+        # Intense PvP: W-tap sprint resets, jump-crit chains, high-CPS bursts, fast manual hotbar
+        # swaps (sword/axe/mace/pearl/totem/spear), heavy KB, 180-deg tracking flicks, varied ping/jitter
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        human_rotation(w, rng, sens_step, 1.8)
+        for _ in range(int(rng.integers(1, 5))):
+            idx = int(rng.integers(2, WINDOW_SIZE - 4))
+            mag_y = float(rng.choice([-1.0, 1.0]) * rng.uniform(35.0, 165.0))
+            mag_y = round(mag_y / max(sens_step, 1e-4)) * sens_step
+            w[idx, F_DYAW] = np.clip(mag_y * 0.62, -180.0, 180.0)
+            w[idx + 1, F_DYAW] = np.clip(mag_y * 0.28, -180.0, 180.0)
+            w[idx + 2, F_DYAW] = np.clip(-mag_y * 0.09, -180.0, 180.0)
+        jp = -1
+        kb_left = 0
+        last_atk = -12
+        spear_mode = rng.random() < 0.28
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.22)
+            wtap = (t % int(rng.integers(10, 14))) in (0, 1)
+            sp = rng.uniform(0.10, 0.16) if wtap else rng.uniform(0.22, 0.34)
+            if jp < 0 and rng.random() < 0.15:
+                jp = 0
+            if jp >= 0:
+                w[t, F_ONGROUND] = 0.0
+                w[t, F_DY] = 0.42 - 0.08 * jp
+                sp *= 1.12
+                jp += 1
+                if jp > 10 or w[t, F_DY] < -0.52:
+                    jp = -1
+            if kb_left == 0 and rng.random() < 0.09:
+                kb_left = int(rng.integers(5, 10))
+                kb_ang = heading + np.pi + rng.normal(0.0, 0.4)
+                kb_h = rng.uniform(0.22, 0.58)
+                w[t, F_DX] = np.cos(kb_ang) * kb_h
+                w[t, F_DZ] = np.sin(kb_ang) * kb_h
+                w[t, F_DY] = rng.uniform(0.22, 0.42)
+                w[t, F_ONGROUND] = 0.0
+                jp = 1
+            else:
+                w[t, F_DX] = np.cos(heading) * sp
+                w[t, F_DZ] = np.sin(heading) * sp
+            if kb_left > 0:
+                w[t, F_HURT] = 1.0
+                kb_left -= 1
+            if t - last_atk >= int(rng.integers(5, 14)):
+                w[t, F_ATK] = 1.0
+                w[t, F_TDIST] = rng.uniform(2.4, 4.6) if spear_mode else rng.uniform(1.4, 3.35)
+                w[t, F_TANG] = rng.uniform(2.0, 22.0)
+                r = rng.random()
+                w[t, F_SLOT] = 3.0 if r < 0.07 else (2.0 if r < 0.22 else (1.0 if r < 0.60 else 0.0))
+                last_atk = t
+            elif rng.random() < 0.12:
+                w[t, F_SLOT] = float(rng.choice([1.0, 2.0]))
+            if rng.random() < 0.08:
+                w[t, F_PLC_FLAG] = 1.0
+                w[t, F_PLC_SNAP] = rng.uniform(2.0, 26.0)
+            w[t, F_ATK_INT] = float(min(40, t - last_atk))
+        high_net = rng.random() < 0.40
+        apply_network(w, rng, 110.0 if high_net else 10.0, 320.0 if high_net else 160.0, jitter_scale=2.2 if high_net else 1.2, mspt_spike=high_net)
+        if high_net:
+            for t in range(WINDOW_SIZE):
+                if w[t, F_PKTS_TICK] == 0:
+                    w[t, F_DX] = w[t, F_DY] = w[t, F_DZ] = 0.0
+                elif w[t, F_PKTS_TICK] > 1:
+                    m = min(3.0, w[t, F_PKTS_TICK])
+                    w[t, F_DX] = float(np.clip(w[t, F_DX] * m, -1.3, 1.3))
+                    w[t, F_DZ] = float(np.clip(w[t, F_DZ] * m, -1.3, 1.3))
+
+    elif profile == "analog_controller_smooth":
+        # Non-mouse human input: analog stick, touchpad, or cinematic smooth camera (no robotic locked attacks)
+        w[:, F_SPEED_MOD] = rng.choice([1.0, 1.3])
+        w[:, F_MFLAGS] = rng.choice([0.0, 1.0])
+        base_y = rng.uniform(2.5, 22.0)
+        freq = rng.uniform(0.05, 0.22)
+        phase = rng.uniform(0.0, 6.28)
+        for t in range(WINDOW_SIZE):
+            w[t, F_DYAW] = base_y * np.sin(t * freq + phase) + rng.normal(0.0, 0.45)
+            w[t, F_DPITCH] = (base_y * 0.28) * np.cos(t * freq * 0.8 + phase) + rng.normal(0.0, 0.25)
+            w[t, F_GCD_YAW] = float(np.clip(rng.uniform(0.04, 0.42), 0.0, 0.49))
+            w[t, F_GCD_PITCH] = float(np.clip(rng.uniform(0.04, 0.42), 0.0, 0.49))
+            heading += rng.normal(0.0, 0.09)
+            sp = rng.uniform(0.12, 0.29)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        # Occasional natural human swings (wide angle error, never tight aimbot lock)
+        if rng.random() < 0.35:
+            last_atk = -14
+            for t in range(WINDOW_SIZE):
+                if t - last_atk >= int(rng.integers(11, 20)):
+                    w[t, F_ATK] = 1.0
+                    w[t, F_TDIST] = rng.uniform(1.8, 3.2)
+                    w[t, F_TANG] = rng.uniform(5.0, 24.0)
+                    last_atk = t
+                w[t, F_ATK_INT] = float(min(40, t - last_atk))
+        apply_network(w, rng, 10.0, 240.0, jitter_scale=1.3)
+
     else:
         # idle / building / placing blocks
         human_rotation(w, rng, sens_step, 0.9)
@@ -677,20 +799,24 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     elif profile == "timer_speed_drift":
         # Sustained timer acceleration (1.15x - 1.75x) OR illegal speed without potion/elytra/vehicle
         mode = rng.choice(["timer", "speed", "both"])
-        base_ping = rng.uniform(0.0, 160.0)
-        w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, 3.0, WINDOW_SIZE), 0.0, 1000.0)
-        w[:, F_MSPT] = np.clip(rng.uniform(0.5, 36.0) + rng.normal(0.0, 1.5, WINDOW_SIZE), 0.2, 200.0)
+        base_ping = rng.uniform(0.0, 310.0)
+        w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, max(3.0, base_ping * 0.06), WINDOW_SIZE), 0.0, 1000.0)
+        w[:, F_MSPT] = np.clip(rng.uniform(0.5, 42.0) + rng.normal(0.0, 2.0, WINDOW_SIZE), 0.2, 200.0)
 
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
 
         if mode in ("timer", "both"):
             factor = rng.uniform(1.16, 1.85)
-            w[:, F_PKT_INT] = np.clip((50.0 / factor) + rng.normal(0.0, 1.8, WINDOW_SIZE), 15.0, 45.0)
-            w[:, F_PKTS_TICK] = np.clip(factor + rng.normal(0.0, 0.12, WINDOW_SIZE), 1.12, 3.0)
+            w[:, F_PKT_INT] = np.clip((50.0 / factor) + rng.normal(0.0, 2.2, WINDOW_SIZE), 15.0, 45.0)
+            w[:, F_PKTS_TICK] = np.clip(factor + rng.normal(0.0, 0.14, WINDOW_SIZE), 1.12, 3.0)
         else:
-            w[:, F_PKT_INT] = np.clip(50.0 + rng.normal(0.0, 3.5, WINDOW_SIZE), 35.0, 65.0)
+            w[:, F_PKT_INT] = np.clip(50.0 + rng.normal(0.0, 4.0, WINDOW_SIZE), 35.0, 65.0)
             w[:, F_PKTS_TICK] = 1.0
+        # Include jittery high-ping timer/speed bursts on 35% of samples so ping alone doesn't hide sustained drift
+        if rng.random() < 0.35:
+            for t in range(0, WINDOW_SIZE, int(rng.integers(8, 16))):
+                w[t, F_PKT_INT] = float(np.clip(w[t, F_PKT_INT] + rng.uniform(10.0, 35.0), 18.0, 95.0))
 
         if mode in ("speed", "both"):
             sp = rng.uniform(0.42, 0.98)
@@ -704,8 +830,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 heading += rng.normal(0.0, 0.06)
                 w[t, F_DX] = np.cos(heading) * sp
                 w[t, F_DZ] = np.sin(heading) * sp
-        sens = 0.15
-        human_rotation(w, rng, sens, 1.0)
+        human_rotation(w, rng, sample_sens_step(rng), 1.0)
 
     elif profile == "attribute_swap_macro":
         # Automated attribute-swap macro (A -> B -> Attack -> A inside the same tick, F_SLOT >= 2 on attacks)
@@ -714,7 +839,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         apply_network(w, rng, 0.0, 170.0, jitter_scale=1.1)
         manual_aim = rng.random() < 0.55
         if manual_aim:
-            human_rotation(w, rng, 0.15, 1.3)
+            human_rotation(w, rng, sample_sens_step(rng), 1.3)
         for t in range(WINDOW_SIZE):
             heading += rng.normal(0.0, 0.12)
             sp = rng.uniform(0.19, 0.30)
@@ -749,7 +874,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
             w[t, F_DX] = np.cos(heading) * sp
             w[t, F_DZ] = np.sin(heading) * sp
             w[t, F_DY] = rng.normal(0.0, 0.002)  # unnaturally dead-flat on water surface
-        human_rotation(w, rng, 0.15, 0.7)
+        human_rotation(w, rng, sample_sens_step(rng), 0.7)
 
     elif profile == "scaffold_snap_bridge":
         # Hacked Scaffold / fast snap-bridge: brisk movement + rapid block placements with sharp off-GCD snaps
@@ -780,7 +905,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         base_ping = rng.uniform(5.0, 75.0)
         w[:, F_PING] = np.clip(base_ping + rng.normal(0.0, 2.0, WINDOW_SIZE), 0.0, 95.0)
         w[:, F_MSPT] = np.clip(rng.uniform(2.0, 24.0) + rng.normal(0.0, 1.0, WINDOW_SIZE), 0.5, 32.0)
-        human_rotation(w, rng, 0.15, 0.9)
+        human_rotation(w, rng, sample_sens_step(rng), 0.9)
         t = 0
         while t < WINDOW_SIZE:
             stall = int(rng.integers(7, 17))
@@ -805,7 +930,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
         apply_network(w, rng, 0.0, 180.0, jitter_scale=1.1)
-        human_rotation(w, rng, 0.15, 1.3)
+        human_rotation(w, rng, sample_sens_step(rng), 1.3)
         for t in range(WINDOW_SIZE):
             heading += rng.normal(0.0, 0.12)
             sp = rng.uniform(0.19, 0.30)
@@ -825,8 +950,8 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         # Anti-KB / Velocity cheat: repeated hurtTime > 0 episodes with virtually zero knockback displacement
         w[:, F_SPEED_MOD] = 1.3
         w[:, F_MFLAGS] = 1.0
-        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.1)
-        human_rotation(w, rng, 0.15, 1.1)
+        apply_network(w, rng, 0.0, 310.0, jitter_scale=1.5)
+        human_rotation(w, rng, sample_sens_step(rng), 1.1)
         sp = rng.uniform(0.21, 0.30)
         for t in range(WINDOW_SIZE):
             heading += rng.normal(0.0, 0.05)
@@ -850,8 +975,8 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         # and at rapid intervals (4-8 ticks) with small/normal visible camera rotation.
         w[:, F_SPEED_MOD] = rng.choice([1.0, 1.3])
         w[:, F_MFLAGS] = rng.choice([0.0, 1.0])
-        apply_network(w, rng, 0.0, 180.0, jitter_scale=1.1)
-        human_rotation(w, rng, 0.15, 0.85)
+        apply_network(w, rng, 0.0, 280.0, jitter_scale=1.3)
+        human_rotation(w, rng, sample_sens_step(rng), 0.85)
         sp = rng.uniform(0.05, 0.30)
         for t in range(WINDOW_SIZE):
             heading += rng.normal(0.0, 0.08)
@@ -884,7 +1009,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
             w[t, F_DX] = np.cos(heading) * sp
             w[t, F_DZ] = np.sin(heading) * sp
             w[t, F_DY] = const_dy + rng.normal(0.0, 0.001)
-        human_rotation(w, rng, 0.15, 0.9)
+        human_rotation(w, rng, sample_sens_step(rng), 0.9)
 
     else:  # smooth_aimbot_hybrid / fly_hover / nofall_spoof
         if profile == "fly_hover":
@@ -903,7 +1028,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                     w[t, F_DY] = rng.uniform(0.10, 0.42)
                 else:
                     w[t, F_DY] = rng.uniform(-0.05, 0.02)
-            human_rotation(w, rng, 0.15, 0.8)
+            human_rotation(w, rng, sample_sens_step(rng), 0.8)
         elif profile == "nofall_spoof":
             # Spoofed onGround=1 while continuously falling downward (dy < -0.15)
             w[:, F_ONGROUND] = 1.0
@@ -916,7 +1041,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
                 w[t, F_DY] = rng.uniform(-1.8, -0.22)
                 if rng.random() < 0.15:
                     w[t, F_ONGROUND] = 0.0  # flicker NoFall pattern
-            human_rotation(w, rng, 0.15, 0.9)
+            human_rotation(w, rng, sample_sens_step(rng), 0.9)
         else:
             w[:, F_SPEED_MOD] = 1.3
             w[:, F_MFLAGS] = 1.0
@@ -1016,16 +1141,18 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
 
     legit_profiles = [
-        ("walk_sprint_jump", 0.15),
-        ("stairs_water_elytra_vehicle", 0.16),
-        ("eff5_haste_mining", 0.09),
-        ("chaotic_mouse_flicks", 0.09),
-        ("high_ping_jitter", 0.14),
-        ("legit_pvp_combat", 0.10),
-        ("idle_building", 0.05),
-        ("ice_soul_speed_movement", 0.07),
-        ("special_vertical_blocks", 0.08),
-        ("combat_mobility_vanilla", 0.07),
+        ("walk_sprint_jump", 0.12),
+        ("stairs_water_elytra_vehicle", 0.13),
+        ("eff5_haste_mining", 0.07),
+        ("chaotic_mouse_flicks", 0.07),
+        ("high_ping_jitter", 0.12),
+        ("legit_pvp_combat", 0.07),
+        ("intense_pvp_advanced", 0.12),
+        ("analog_controller_smooth", 0.08),
+        ("idle_building", 0.04),
+        ("ice_soul_speed_movement", 0.06),
+        ("special_vertical_blocks", 0.06),
+        ("combat_mobility_vanilla", 0.06),
     ]
     cheat_profiles = [
         ("rotation_snap_aimbot", 0.09),

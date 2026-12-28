@@ -91,9 +91,12 @@ public final class GcdTracker {
         int bestFreq = 0;
         for (int i = 0; i < count; i++) {
             float v = values[i];
+            // Relative tolerance prevents ultra-low sensitivities (e.g. 0.02 deg) from
+            // merging unrelated GCD remainders into one bucket (0.01 is 50% of 0.02).
+            float tol = Math.min(QUANT_TOLERANCE, Math.max(0.0005f, v * 0.15f));
             int freq = 0;
             for (int j = 0; j < count; j++) {
-                if (Math.abs(values[j] - v) <= QUANT_TOLERANCE) {
+                if (Math.abs(values[j] - v) <= tol) {
                     freq++;
                 }
             }
