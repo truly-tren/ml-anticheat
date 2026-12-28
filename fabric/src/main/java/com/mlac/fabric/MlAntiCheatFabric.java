@@ -41,6 +41,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -494,6 +495,23 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 if (velAlert != null) {
                     emitPhysicsAlert(sp.getGameProfile().name(), velAlert, pingMs, mspt);
                     recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, velAlert, pingMs, mspt);
+                }
+                if (PHYSICS_CONFIG.cancelViolations && st.getPhysics().wasLastVelocityViolated()) {
+                    double rvx = st.getPhysics().getLastVelReapplyX();
+                    double rvy = st.getPhysics().getLastVelReapplyY();
+                    double rvz = st.getPhysics().getLastVelReapplyZ();
+                    st.getPhysics().markSkipNextExpectedVelocity(nowMs);
+                    sp.setDeltaMovement(rvx, rvy, rvz);
+                    sp.connection.send(new ClientboundSetEntityMotionPacket(sp.getId(), new Vec3(rvx, rvy, rvz)));
+                    if (PHYSICS_CONFIG.enableSetback && !ceilingBlocked && !wallBlocked) {
+                        double px = Math.max(-1.0, Math.min(1.0, rvx * 1.5));
+                        double py = Math.max(0.0, Math.min(0.8, rvy * 0.8));
+                        double pz = Math.max(-1.0, Math.min(1.0, rvz * 1.5));
+                        if (level.noCollision(sp, sp.getBoundingBox().move(px, py, pz))) {
+                            sp.teleportTo(sp.getX() + px, sp.getY() + py, sp.getZ() + pz);
+                            st.getPhysics().grantVelocityGrace(16);
+                        }
+                    }
                 }
             }
 

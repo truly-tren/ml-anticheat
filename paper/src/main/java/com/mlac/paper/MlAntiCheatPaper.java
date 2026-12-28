@@ -440,6 +440,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                                     // Short liftoff suppression only; extends if the player actually becomes airborne (prevents grounded PvP bypass)
                                     st.onVelocityLaunch(36, 12, 140);
                                 } else if (msg instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
+                                    if (st.getPhysics().consumeSkipExpectedVelocity(System.currentTimeMillis())) {
+                                        super.write(ctx, msg, promise);
+                                        return;
+                                    }
                                     Vec3 m = mot.movement();
                                     st.getPhysics().recordExpectedVelocity(physicsConfig, m.x, m.y, m.z, st.getEffectivePingMs(sp.connection.latency()));
                                     if (m.y >= 0.72 || m.lengthSqr() >= 1.5) {
@@ -811,6 +815,23 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 if (velAlert != null) {
                     emitPhysicsAlert(sp.getGameProfile().name(), velAlert, pingMs, mspt);
                     recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, velAlert, pingMs, mspt);
+                }
+                if (physicsConfig.cancelViolations && st.getPhysics().wasLastVelocityViolated()) {
+                    double rvx = st.getPhysics().getLastVelReapplyX();
+                    double rvy = st.getPhysics().getLastVelReapplyY();
+                    double rvz = st.getPhysics().getLastVelReapplyZ();
+                    st.getPhysics().markSkipNextExpectedVelocity(nowMs);
+                    sp.setDeltaMovement(rvx, rvy, rvz);
+                    sp.connection.send(new ClientboundSetEntityMotionPacket(sp.getId(), new Vec3(rvx, rvy, rvz)));
+                    if (physicsConfig.enableSetback && !ceilingBlocked && !wallBlocked) {
+                        double px = Math.max(-1.0, Math.min(1.0, rvx * 1.5));
+                        double py = Math.max(0.0, Math.min(0.8, rvy * 0.8));
+                        double pz = Math.max(-1.0, Math.min(1.0, rvz * 1.5));
+                        if (level.noCollision(sp, sp.getBoundingBox().move(px, py, pz))) {
+                            sp.teleportTo(sp.getX() + px, sp.getY() + py, sp.getZ() + pz);
+                            st.getPhysics().grantVelocityGrace(16);
+                        }
+                    }
                 }
             }
 

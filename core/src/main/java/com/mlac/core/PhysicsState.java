@@ -70,6 +70,7 @@ public final class PhysicsState {
 
     // Blatant Velocity / Anti-KB state (single pending KB window; never overwritten during spam hits)
     private boolean pendingVel = false;
+    private double velExpX = 0.0, velExpZ = 0.0;
     private double velExpH = 0.0, velExpY = 0.0;
     private double velDirX = 0.0, velDirZ = 0.0;
     private double velStartX = 0.0, velStartY = 0.0, velStartZ = 0.0;
@@ -79,6 +80,10 @@ public final class PhysicsState {
     private int velocityStreak = 0;
     private long lastVelocityFlagMs = -1_000_000L;
     private long lastVelocityAlertMs = -1_000_000L;
+    private long velocityBlockUntilMs = 0L;
+    private boolean lastVelocityViolated = false;
+    private double lastVelReapplyX = 0.0, lastVelReapplyY = 0.0, lastVelReapplyZ = 0.0;
+    private long skipVelRecordUntilMs = 0L;
 
     public void reset(double x, double y, double z, int grace) {
         this.lastX = x;
@@ -123,6 +128,12 @@ public final class PhysicsState {
         synchronized (this) {
             this.pendingVel = false;
             this.velocityStreak = 0;
+            this.velocityBlockUntilMs = 0L;
+            this.lastVelocityViolated = false;
+            this.lastVelReapplyX = 0.0;
+            this.lastVelReapplyY = 0.0;
+            this.lastVelReapplyZ = 0.0;
+            this.skipVelRecordUntilMs = 0L;
         }
     }
 
@@ -663,6 +674,8 @@ public final class PhysicsState {
             velDirX = 0.0;
             velDirZ = 0.0;
         }
+        velExpX = vx;
+        velExpZ = vz;
         velExpH = velH;
         velExpY = vy;
         velStartX = lastX;
@@ -679,6 +692,27 @@ public final class PhysicsState {
     public synchronized boolean hasPendingVelocity() {
         return pendingVel;
     }
+
+    public synchronized void markSkipNextExpectedVelocity(long nowMs) {
+        this.skipVelRecordUntilMs = nowMs + 1_000L;
+        this.pendingVel = false;
+    }
+
+    public synchronized boolean consumeSkipExpectedVelocity(long nowMs) {
+        if (skipVelRecordUntilMs > 0L && nowMs <= skipVelRecordUntilMs) {
+            skipVelRecordUntilMs = 0L;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized boolean wasLastVelocityViolated() {
+        return lastVelocityViolated;
+    }
+
+    public synchronized double getLastVelReapplyX() { return lastVelReapplyX; }
+    public synchronized double getLastVelReapplyY() { return lastVelReapplyY; }
+    public synchronized double getLastVelReapplyZ() { return lastVelReapplyZ; }
 
     public synchronized double getPendingVelDirX() {
         return velDirX;
@@ -711,6 +745,7 @@ public final class PhysicsState {
         float serverMspt,
         long nowMs
     ) {
+        lastVelocityViolated = false;
         if (lastVelocityFlagMs > 0L && (nowMs - lastVelocityFlagMs) > 25_000L) {
             velocityStreak = 0;
         }
@@ -757,12 +792,19 @@ public final class PhysicsState {
         if (yFailed || hBlastFailed) {
             velocityStreak++;
             lastVelocityFlagMs = nowMs;
-            if (velocityStreak >= Math.max(1, cfg.velocityStreak) && (nowMs - lastVelocityAlertMs) >= cfg.alertCooldownMs) {
-                int s = velocityStreak;
-                velocityStreak = 0;
-                lastVelocityAlertMs = nowMs;
-                return "VELOCITY (ignored KB, streak=" + s + ", dy=" + round2(velBestDy) + "/" + round2(velExpY)
-                    + "b, h=" + round2(velBestProjH) + "/" + round2(velExpH) + "b)";
+            if (velocityStreak >= Math.max(1, cfg.velocityStreak) || nowMs < velocityBlockUntilMs) {
+                lastVelocityViolated = true;
+                velocityBlockUntilMs = nowMs + 3_000L;
+                lastVelReapplyX = velExpX;
+                lastVelReapplyY = velExpY;
+                lastVelReapplyZ = velExpZ;
+                if ((nowMs - lastVelocityAlertMs) >= cfg.alertCooldownMs) {
+                    int s = velocityStreak;
+                    velocityStreak = 0;
+                    lastVelocityAlertMs = nowMs;
+                    return "VELOCITY (ignored KB, streak=" + s + ", dy=" + round2(velBestDy) + "/" + round2(velExpY)
+                        + "b, h=" + round2(velBestProjH) + "/" + round2(velExpH) + "b)";
+                }
             }
         }
         return null;

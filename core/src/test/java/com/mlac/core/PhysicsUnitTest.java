@@ -450,19 +450,43 @@ class PhysicsUnitTest {
         PhysicsState hHack = new PhysicsState();
         hHack.reset(0, 64, 0, 0);
         String hAlert = null;
-        for (int hit = 0; hit < 3; hit++) {
+        boolean sawViolated = false;
+        double rx = 0, ry = 0, rz = 0;
+        for (int hit = 0; hit < 4; hit++) {
             hHack.recordExpectedVelocity(cfg, 0.65, 0.0, 0.0, 20f);
+            boolean hitViolated = false;
             for (int tick = 0; tick < 12; tick++) {
                 String res = hHack.checkVelocity(
                     cfg, 0.01, 64, 0,
                     false, false, false, false, false, false, false, false, false, false, false,
                     20f, 8f, t + hit * 1000L + tick * 50L
                 );
+                if (hHack.wasLastVelocityViolated()) {
+                    hitViolated = true;
+                    sawViolated = true;
+                    rx = hHack.getLastVelReapplyX();
+                    ry = hHack.getLastVelReapplyY();
+                    rz = hHack.getLastVelReapplyZ();
+                }
                 if (res != null) hAlert = res;
+            }
+            if (hit < 2) {
+                assertFalse(hitViolated, "Must NOT re-apply KB push before velocityStreak threshold (hit " + (hit + 1) + ")");
+            } else {
+                assertTrue(hitViolated, "Must re-apply KB push at and after velocityStreak threshold (hit " + (hit + 1) + ")");
             }
         }
         assertNotNull(hAlert, "Expected VELOCITY alert on 3 ignored horizontal blasts");
         assertTrue(hAlert.startsWith("VELOCITY ("));
+        assertTrue(sawViolated, "Expected velocity violation flag for active KB reapply");
+        assertEquals(0.65, rx, 1e-6);
+        assertEquals(0.0, ry, 1e-6);
+        assertEquals(0.0, rz, 1e-6);
+
+        // One-shot skip guard prevents infinite loop when re-applying ClientboundSetEntityMotionPacket
+        hHack.markSkipNextExpectedVelocity(t + 5_000L);
+        assertTrue(hHack.consumeSkipExpectedVelocity(t + 5_100L));
+        assertFalse(hHack.consumeSkipExpectedVelocity(t + 5_200L));
     }
 
     @Test
