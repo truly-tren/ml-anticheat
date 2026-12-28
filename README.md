@@ -27,7 +27,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - Firework-aware `ElytraFly` check catching sustained dead-flat hover (`|dy| < 0.015`) and zero-acceleration locked climbs while exempting firework boosts, Riptide, water, vehicles, and lag.
   - **Blatant-only Velocity / Anti-KB check:** tracks server-sent `ClientboundSetEntityMotionPacket` and `ClientboundAddEntityMotionPacket.impulse()` displacement over a ping-compensated window (`clamp(round(ping/50) + 2, 2..12) + 6` ticks) without overwriting pending checks during spam hits. Flags strictly blatant cancellations over 3 consecutive hits (`<= 20%` upward KB with open ceiling, or `>= 0.50 b/t` horizontal blast reduced to `<= 0.05b` with no wall) while exempting ceilings, walls, liquids, climbables, special blocks, shield blocking, elytra, vehicles, `ping > 350ms`/NaN, and server lag (`mspt > 70`).
   - Combat **Reach** (respects Spear `DataComponents.ATTACK_RANGE` / `ENTITY_INTERACTION_RANGE`, active launch margins, and a 3D speed margin for fast Mace dives), **Hitboxes** (crosshair ray-to-AABB miss check), **NoSlow** (sustained high ground speed while eating/drinking/shielding/drawing bows, honoring MC 26.4.1 `DataComponents.USE_EFFECTS` so spears with `canSprint=true, speedMultiplier=1.0f` and other full-speed items never false-flag), airborne horizontal **Speed**, packet **Timer** rate, and **FastBreak** (with `serverMspt`/ping grace).
-  - **Active Violation Cancellation (`cancel-violations: true`):** Cancels violating attacks (Reach, Hitboxes, Honeypot ESP), impossible breaks (FastBreak with block resync, Honeypot bait ores), stops ElytraFly gliding (`stopFallFlying()`), and pulls back Fly, Speed, Timer, and NoSlow violations to the last safe position — continuing to cancel repeated violations even during the 2-second alert cooldown.
+  - **Active Violation Cancellation (`cancel-violations: true`):** Cancels violating attacks (Reach, Hitboxes, Honeypot ESP), impossible breaks (FastBreak with block resync, Honeypot bait ores), stops ElytraFly gliding (`stopFallFlying()`), pulls back Fly, Speed, Timer, and NoSlow violations to the last safe position, and re-applies knockback (packet + bounded collision-checked push) on confirmed blatant Anti-KB (`velocityStreak >= 3`) — continuing to enforce repeated violations during the 2-second alert cooldown.
   - MC 26.4.1 velocity/impulse tracking via `ClientboundAddEntityMotionPacket` (`ServerExplosion` for Wind Burst, Wind Charge, TNT, Crystals, Anchors), magnitude-gated `ClientboundSetEntityMotionPacket`, `ClientboundExplodePacket`, Spear `STAB`, `isIgnoringFallDamageFromCurrentImpulse()`, and `isInPostImpulseGraceTime()`.
 - **Specialists & Honeypots:**
   - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
@@ -60,12 +60,12 @@ From the repository root:
 # Run core unit tests (61 tests, including ONNX vs PureJava & batch parity, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
 ./gradlew :core:test
 
-# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.7.jar
-# and slim Paper JAR (~603 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.7-slim.jar
+# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.8.jar
+# and slim Paper JAR (~604 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.8-slim.jar
 ./gradlew :paper:shadowJar :paper:slimJar
 
-# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.7.jar
-# and slim Fabric JAR (~1.0 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.7-slim.jar
+# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.8.jar
+# and slim Fabric JAR (~1.0 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.8-slim.jar
 ./gradlew :fabric:build
 ```
 
@@ -116,14 +116,14 @@ python eval_jitter.py --data dataset.npz --onnx ../core/src/main/resources/mlac/
 
 Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.7` model (`thr=0.85`):
+`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.8` model (`thr=0.85`):
 - **Overall held-out (`n=3,686`):** `ROC-AUC = 0.997283`, `P = 99.57%`, `R = 97.90%`, `FPR = 0.200% (5/2,497)` (`0.160%` at `thr=0.90`).
 - **Synthetic held-out (`n=2,794`):** `ROC-AUC = 0.999999`, `P = 99.81%`, `R = 100.00%`, `FPR = 0.115% (2/1,737)`.
 - **Live-only held-out (`n=892`):** `ROC-AUC = 0.965500`, `P = 97.27%`, `R = 81.06%`, `FPR = 0.395% (3/760)` (`0.000% (0/760)` under `high_jitter` and `extreme_spike`).
 - **Intense synthetic stress suite (`n=2,800` legit + `2,400` cheat across `0–200%` sens, controller/cinematic aim, intense PvP, spear charge, and high ping):** `ROC-AUC = 0.99565`, `P = 100.00%`, `R = 93.54%`, `FPR = 0.000% (0/2,800)`.
 - **Parity:** PyTorch vs ONNX Runtime max abs diff `9.65e-08`; ONNX vs PureJava max abs diff `6.73e-08`; ONNX dynamic batch vs single max abs diff `0.0`.
 
-### Performance & Integration Benchmark (`v1.9.7`, Paper & Fabric `26.4.1`)
+### Performance & Integration Benchmark (`v1.9.8`, Paper & Fabric `26.4.1`)
 - **ONNX Runtime throughput (dynamic batching, `batchMaxSize=32, batchWaitMs=0`):**
   - Raw Java `OnnxInferenceEngine` (1 intra-op thread): `14.6k win/s` (`68.6 µs/win`) at `batch=1` → **`21.1k win/s` (`47.3 µs/win`, +45%)** at `batch=32` (exact `0.0` batch-vs-single parity).
   - End-to-end `AsyncAntiCheatEngine` bursts (10 waves, 2 workers, `queue-capacity: 1024`): **50 players** `32.8ms → 16.5ms` (**1.99×**), **100 players** `43.4ms → 32.3ms` (**1.34×**), **250 players** `107.3ms → 74.3ms` (**1.44×**), **500 players** `204.2ms → 141.7ms` (**1.44×**, `35.3k win/s`), reducing JNI calls from `5,000` to `169` (~29.6× fewer).
