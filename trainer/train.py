@@ -355,6 +355,7 @@ def main() -> None:
             do_constant_folding=True,
             input_names=["input"],
             output_names=["prob"],
+            dynamic_axes={"input": {0: "batch"}, "prob": {0: "batch"}},
             dynamo=False,
         )
     except TypeError:
@@ -367,6 +368,7 @@ def main() -> None:
             do_constant_folding=True,
             input_names=["input"],
             output_names=["prob"],
+            dynamic_axes={"input": {0: "batch"}, "prob": {0: "batch"}},
         )
     print(f"\nExported ONNX model to {args.onnx_out} ({args.onnx_out.stat().st_size} bytes)")
 

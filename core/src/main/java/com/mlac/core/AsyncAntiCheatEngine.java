@@ -8,8 +8,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -66,6 +68,7 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     private final Gson gson = new Gson();
 
     private final AtomicLong inferencesRun = new AtomicLong();
+    private final AtomicLong batchesRun = new AtomicLong();
     private final AtomicLong droppedWindows = new AtomicLong();
     private final AtomicLong coalescedWindows = new AtomicLong();
     private final AtomicLong totalInferenceNanos = new AtomicLong();
@@ -115,8 +118,13 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     }
 
     private void workerLoop() {
+        final List<PendingSnapshot> batch = new ArrayList<>();
         while (true) {
-            PendingSnapshot snap;
+            batch.clear();
+            ScoringConfig cfg = this.config;
+            int maxBatch = Math.max(1, Math.min(Math.max(1, cfg.batchMaxSize), inferenceEngine.preferredBatchSize()));
+            int waitMs = maxBatch > 1 ? Math.max(0, cfg.batchWaitMs) : 0;
+
             synchronized (queueLock) {
                 while (pendingOrder.isEmpty() && !closing) {
                     try {
@@ -128,53 +136,133 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
                 if (closing && pendingOrder.isEmpty()) {
                     return;
                 }
-                UUID uid = pendingOrder.pollFirst();
-                snap = pendingByPlayer.remove(uid);
-                if (snap == null) {
-                    continue;
+                drainIntoBatchLocked(batch, maxBatch);
+
+                if (waitMs > 0 && !closing && !batch.isEmpty() && batch.size() < maxBatch) {
+                    long deadlineNs = System.nanoTime() + waitMs * 1_000_000L;
+                    while (batch.size() < maxBatch && !closing) {
+                        drainIntoBatchLocked(batch, maxBatch);
+                        if (batch.size() >= maxBatch || closing) break;
+                        long remNs = deadlineNs - System.nanoTime();
+                        if (remNs <= 0L) break;
+                        try {
+                            queueLock.wait(remNs / 1_000_000L, (int) (remNs % 1_000_000L));
+                        } catch (InterruptedException e) {
+                            if (closing) break;
+                        }
+                    }
+                    drainIntoBatchLocked(batch, maxBatch);
                 }
             }
 
-            if (snap.state().isRemoved()) {
+            if (batch.isEmpty()) {
                 continue;
             }
 
-            long waitNs = Math.max(0L, System.nanoTime() - snap.submittedNs());
-            maxWaitNanos.accumulateAndGet(waitNs, Math::max);
-
-            long start = System.nanoTime();
-            float prob;
-            try {
-                prob = inferenceEngine.predict(snap.window());
-            } catch (Throwable t) {
-                logger.accept("Inference error for " + snap.playerName() + ": " + t.getMessage());
+            // Filter out any player that disconnected while waiting to form the batch
+            int count = 0;
+            for (int i = 0; i < batch.size(); i++) {
+                PendingSnapshot snap = batch.get(i);
+                if (!snap.state().isRemoved()) {
+                    batch.set(count++, snap);
+                }
+            }
+            if (count == 0) {
                 continue;
+            }
+            while (batch.size() > count) {
+                batch.remove(batch.size() - 1);
+            }
+
+            long batchStartNs = System.nanoTime();
+            for (int i = 0; i < count; i++) {
+                long waitNs = Math.max(0L, batchStartNs - batch.get(i).submittedNs());
+                maxWaitNanos.accumulateAndGet(waitNs, Math::max);
+            }
+
+            float[] probs;
+            boolean[] valid = new boolean[count];
+            long start = System.nanoTime();
+            if (count == 1) {
+                probs = new float[1];
+                PendingSnapshot snap = batch.get(0);
+                try {
+                    probs[0] = inferenceEngine.predict(snap.window());
+                    valid[0] = true;
+                } catch (Throwable t) {
+                    logger.accept("Inference error for " + snap.playerName() + ": " + t.getMessage());
+                }
+            } else {
+                float[][] windows = new float[count][];
+                for (int i = 0; i < count; i++) {
+                    windows[i] = batch.get(i).window();
+                }
+                try {
+                    probs = inferenceEngine.predictBatch(windows);
+                    for (int i = 0; i < count; i++) {
+                        valid[i] = i < probs.length;
+                    }
+                } catch (Throwable batchErr) {
+                    logger.accept("Batch inference error (size=" + count + "), falling back to per-window: " + batchErr.getMessage());
+                    probs = new float[count];
+                    for (int i = 0; i < count; i++) {
+                        PendingSnapshot snap = batch.get(i);
+                        try {
+                            probs[i] = inferenceEngine.predict(snap.window());
+                            valid[i] = true;
+                        } catch (Throwable t) {
+                            logger.accept("Inference error for " + snap.playerName() + ": " + t.getMessage());
+                        }
+                    }
+                }
             }
             long elapsed = System.nanoTime() - start;
-            inferencesRun.incrementAndGet();
-            totalInferenceNanos.addAndGet(elapsed);
 
-            if (snap.state().isRemoved()) {
-                continue;
+            int succeeded = 0;
+            for (int i = 0; i < count; i++) {
+                if (valid[i]) succeeded++;
+            }
+            if (succeeded > 0) {
+                inferencesRun.addAndGet(succeeded);
+                batchesRun.incrementAndGet();
+                totalInferenceNanos.addAndGet(elapsed);
             }
 
-            WindowScorer.ScoreResult res = snap.state().getScorer().update(
-                prob, snap.pingMs(), snap.serverMspt(), System.currentTimeMillis()
-            );
-            if (res.shouldAlert() || res.shouldPunish()) {
-                String category = classifyCategory(snap.window());
-                AlertEvent ev = new AlertEvent(
-                    snap.playerId(), snap.playerName(),
-                    res.windowProb(), res.aggScore(), res.buffer(),
-                    snap.pingMs(), snap.serverMspt(), category, System.currentTimeMillis()
+            long nowMs = System.currentTimeMillis();
+            for (int i = 0; i < count; i++) {
+                if (!valid[i]) continue;
+                PendingSnapshot snap = batch.get(i);
+                if (snap.state().isRemoved()) {
+                    continue;
+                }
+                WindowScorer.ScoreResult res = snap.state().getScorer().update(
+                    probs[i], snap.pingMs(), snap.serverMspt(), nowMs
                 );
-                if (res.shouldAlert()) {
-                    totalAlerts.incrementAndGet();
-                    alertCallback.accept(ev);
+                if (res.shouldAlert() || res.shouldPunish()) {
+                    String category = classifyCategory(snap.window());
+                    AlertEvent ev = new AlertEvent(
+                        snap.playerId(), snap.playerName(),
+                        res.windowProb(), res.aggScore(), res.buffer(),
+                        snap.pingMs(), snap.serverMspt(), category, nowMs
+                    );
+                    if (res.shouldAlert()) {
+                        totalAlerts.incrementAndGet();
+                        alertCallback.accept(ev);
+                    }
+                    if (res.shouldPunish()) {
+                        punishCallback.accept(ev);
+                    }
                 }
-                if (res.shouldPunish()) {
-                    punishCallback.accept(ev);
-                }
+            }
+        }
+    }
+
+    private void drainIntoBatchLocked(List<PendingSnapshot> batch, int maxBatch) {
+        while (batch.size() < maxBatch && !pendingOrder.isEmpty()) {
+            UUID uid = pendingOrder.pollFirst();
+            PendingSnapshot snap = pendingByPlayer.remove(uid);
+            if (snap != null && !snap.state().isRemoved()) {
+                batch.add(snap);
             }
         }
     }
@@ -332,6 +420,15 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
         if (fastTimer >= 16) return "TIMER";
         if (highSpeed >= 10) return "MOVEMENT";
         return "BEHAVIOR";
+    }
+
+    public long batchesRun() {
+        return batchesRun.get();
+    }
+
+    public double avgBatchSize() {
+        long b = batchesRun.get();
+        return b > 0 ? (double) inferencesRun.get() / b : 0.0;
     }
 
     public StatusSnapshot status() {

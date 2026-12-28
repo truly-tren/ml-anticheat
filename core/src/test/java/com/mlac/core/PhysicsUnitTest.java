@@ -330,6 +330,60 @@ class PhysicsUnitTest {
     }
 
     @Test
+    void noSlowExemptsSpearAndFullSpeedUseEffectsWhileKeepingSlowItemChecksStrict() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        long t = 60_000L;
+
+        // 1. Spear (MC 26.4.1 UseEffects: canSprint=true, speedMultiplier=1.0f) held at full sprint speed must NEVER flag
+        PhysicsState spearUser = new PhysicsState();
+        spearUser.reset(0, 64, 0, 0);
+        for (int i = 1; i <= 40; i++) {
+            spearUser.tick(cfg, i * 0.30, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            assertNull(spearUser.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L, 1.0f, true),
+                "Spear hold at full speed must not false-flag NoSlow at tick " + i);
+        }
+
+        // 2. Even if canSprint=false, speedMultiplier=1.0f (no vanilla slowdown) must NOT flag
+        PhysicsState noSlowItem = new PhysicsState();
+        noSlowItem.reset(0, 64, 0, 0);
+        for (int i = 1; i <= 30; i++) {
+            noSlowItem.tick(cfg, i * 0.28, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            assertNull(noSlowItem.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L, 1.0f, false));
+        }
+
+        // 3. Intermediate custom item (speedMultiplier=0.6f, canSprint=false) allows 0.25 b/t without flagging
+        PhysicsState midItem = new PhysicsState();
+        midItem.reset(0, 64, 0, 0);
+        for (int i = 1; i <= 25; i++) {
+            midItem.tick(cfg, i * 0.25, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            assertNull(midItem.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L, 0.6f, false));
+        }
+
+        // 4. Switching from eating (building streak) to holding a spear must reset streak cleanly
+        PhysicsState switcher = new PhysicsState();
+        switcher.reset(0, 64, 0, 0);
+        for (int i = 1; i <= 12; i++) {
+            switcher.tick(cfg, i * 0.28, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            assertNull(switcher.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L, 0.2f, false));
+        }
+        // Hold spear for 1 tick -> streak resets to 0
+        switcher.tick(cfg, 13 * 0.28, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + 13 * 50L);
+        assertNull(switcher.checkNoSlow(cfg, true, 13, true, false, false, false, -1, 20f, 8f, t + 13 * 50L, 1.0f, true));
+
+        // 5. Normal food/shield (speedMultiplier=0.2f, canSprint=false) at full sprint speed still flags
+        PhysicsState hacker = new PhysicsState();
+        hacker.reset(0, 64, 0, 0);
+        String alert = null;
+        for (int i = 1; i <= 18; i++) {
+            hacker.tick(cfg, i * 0.28, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 50L);
+            String res = hacker.checkNoSlow(cfg, true, i, true, false, false, false, -1, 20f, 8f, t + i * 50L, 0.2f, false);
+            if (res != null) alert = res;
+        }
+        assertNotNull(alert);
+        assertTrue(alert.startsWith("NOSLOW ("));
+    }
+
+    @Test
     void velocityCheckCatchesBlatantAntiKbAndExemptsLegitAndObstacles() {
         PhysicsConfig cfg = new PhysicsConfig();
         long t = 100_000L;

@@ -19,14 +19,14 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - 64-tick sliding windows with 38 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, packet cadence, Levitation/Slow Falling effects, special blocks (slime/honey/cobweb/powder snow/scaffolding), and hurt/knockback state.
   - Bounded off-thread queue using **staggered join evaluation phases** (`floorMod(uuid, stride)`) and **per-player latest-window coalescing** (each player occupies at most one pending immutable snapshot slot, replacing stale snapshots in place with fair FIFO turn, separate `MLAC-Recorder` executor so `/mlac record` never drops samples, and clean disconnect cancellation). Missing/coalesced/dropped inference never updates `WindowScorer`.
   - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
-  - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`).
+  - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`), plus **dynamic batching** (`onnxruntime-batched`, configurable via `batch-max-size` and `batch-wait-ms`) that packs queued player windows into a single `[B, 64, 38]` ONNX tensor call (auto-detecting dynamic vs static `[1, 64, 38]` models and falling back per-window on batch errors).
   - Suppresses ML evaluation during server-verified firework rocket boosts (`onFireworkBoost`) and capped **airborne** velocity launches (`onVelocityLaunch` / `setServerImpulseActive`) until the 64-tick window clears post-landing. Grounded impulses and normal/strong melee knockback never lock ML suppression or AutoBan grace indefinitely.
 - **Deterministic Physics Layer (`PhysicsState`):**
   - NoFall verification against real server block collisions (optional real fall damage enforcement).
   - Fly / Hover / Ascend detection with gravity-aware ascend checks (`dy >= prevDy - 0.02`), extended post-glide tail grace (`30t`) for `Elytra → Mace` arcs, and optional safe-ground setback.
   - Firework-aware `ElytraFly` check catching sustained dead-flat hover (`|dy| < 0.015`) and zero-acceleration locked climbs while exempting firework boosts, Riptide, water, vehicles, and lag.
   - **Blatant-only Velocity / Anti-KB check:** tracks server-sent `ClientboundSetEntityMotionPacket` and `ClientboundAddEntityMotionPacket.impulse()` displacement over a ping-compensated window (`clamp(round(ping/50) + 2, 2..12) + 6` ticks) without overwriting pending checks during spam hits. Flags strictly blatant cancellations over 3 consecutive hits (`<= 20%` upward KB with open ceiling, or `>= 0.50 b/t` horizontal blast reduced to `<= 0.05b` with no wall) while exempting ceilings, walls, liquids, climbables, special blocks, shield blocking, elytra, vehicles, `ping > 350ms`/NaN, and server lag (`mspt > 70`).
-  - Combat **Reach** (respects Spear `DataComponents.ATTACK_RANGE` / `ENTITY_INTERACTION_RANGE`, active launch margins, and a 3D speed margin for fast Mace dives), **Hitboxes** (crosshair ray-to-AABB miss check), **NoSlow** (sustained high ground speed while eating/drinking/shielding/drawing bows), airborne horizontal **Speed**, packet **Timer** rate, and **FastBreak** (with `serverMspt`/ping grace).
+  - Combat **Reach** (respects Spear `DataComponents.ATTACK_RANGE` / `ENTITY_INTERACTION_RANGE`, active launch margins, and a 3D speed margin for fast Mace dives), **Hitboxes** (crosshair ray-to-AABB miss check), **NoSlow** (sustained high ground speed while eating/drinking/shielding/drawing bows, honoring MC 26.4.1 `DataComponents.USE_EFFECTS` so spears with `canSprint=true, speedMultiplier=1.0f` and other full-speed items never false-flag), airborne horizontal **Speed**, packet **Timer** rate, and **FastBreak** (with `serverMspt`/ping grace).
   - MC 26.4.1 velocity/impulse tracking via `ClientboundAddEntityMotionPacket` (`ServerExplosion` for Wind Burst, Wind Charge, TNT, Crystals, Anchors), magnitude-gated `ClientboundSetEntityMotionPacket`, `ClientboundExplodePacket`, Spear `STAB`, `isIgnoringFallDamageFromCurrentImpulse()`, and `isInPostImpulseGraceTime()`.
 - **Specialists & Honeypots:**
   - `BaritoneDetector` — voxel-center alignment, cardinal yaw/pitch lock, and low-variance movement/rotation detection.
@@ -48,7 +48,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 - **Minecraft:** 26.4.1
   - PaperMC: `26.4.1.build.90-beta`
   - Fabric: Loader `>=0.16.0` (built with `0.20.1`) + Fabric API (`0.170.1+26.4.1`)
-- **Gradle:** Installed locally (no `gradlew` wrapper is currently included)
+- **Gradle:** Included `./gradlew` wrapper (Gradle 9.9.4; no local Gradle install required)
 - **Trainer (optional):** Python 3.12 with `numpy`, `torch`, `scikit-learn`, `onnx`, `onnxscript`, and `onnxruntime`
 
 ## Building & Testing
@@ -56,17 +56,19 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 From the repository root:
 
 ```bash
-# Run core unit tests (58 tests, including ONNX vs PureJava parity, Velocity, jitter, & queue coalescing)
-gradle :core:test
+# Run core unit tests (60 tests, including ONNX vs PureJava & batch parity, spear NoSlow, Velocity, jitter, & queue coalescing)
+./gradlew :core:test
 
-# Build Paper shadow JAR -> paper/build/libs/ml-anticheat-paper-1.9.6.jar
-gradle :paper:shadowJar
+# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.6.jar
+# and slim Paper JAR (~603 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.6-slim.jar
+./gradlew :paper:shadowJar :paper:slimJar
 
-# Build Fabric mod JAR -> fabric/build/libs/ml-anticheat-fabric-1.9.6.jar
-gradle :fabric:build
+# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.6.jar
+# and slim Fabric JAR (~1.0 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.6-slim.jar
+./gradlew :fabric:build
 ```
 
-> **Note:** Built JARs are ~55–56 MB because they bundle ONNX Runtime native libraries. Prebuilt binaries for tagged releases are published under GitHub Releases.
+> **Note:** Full JARs are ~55–56 MB because they bundle ONNX Runtime native libraries. Slim JARs (`-slim.jar`) omit ONNX Runtime and fall back transparently to `PureJavaInferenceEngine` (`model_weights.json`); prebuilt binaries for tagged releases are published under GitHub Releases.
 
 ## Commands
 
@@ -75,7 +77,7 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 | Command | Description |
 | --- | --- |
 | `/mlac alerts` | Toggle in-game anti-cheat alerts for yourself (console always receives alerts). |
-| `/mlac status` | Show inference backend, tracked players, total inferences, dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
+| `/mlac status` | Show inference backend, tracked players, total inferences, batch count/average size, coalesced/dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
 | `/mlac pardon <player\|uuid>` | Unban directly from `banned-players.json` (by exact UUID or case-insensitive name, avoiding offline/hybrid UUID mismatches) and clear all anti-cheat state/evidence. |
 | `/mlac clear <player\|uuid>` | Unconditionally clear all anti-cheat state, pending wave bans, and persisted evidence for a player. |
 | `/mlac profile <player\|uuid>` | Show a player's live ping, ML window/score/buffer, active bait traps, and auto-ban evidence summary. |
@@ -84,7 +86,7 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 
 ## Configuration
 
-- **Paper:** `paper/src/main/resources/config.yml` (copied to the plugin data folder on first run), including `physics.velocity-*`, `physics.hitbox-*`, `physics.noslow-*`, and `auto-ban.*` settings. For Paper's built-in ore obfuscation, merge [`paper/paper-world-defaults-antixray.yml`](paper/paper-world-defaults-antixray.yml) into your server's `config/paper-world-defaults.yml`.
+- **Paper:** `paper/src/main/resources/config.yml` (copied to the plugin data folder on first run), including `batch-max-size` / `batch-wait-ms`, `physics.velocity-*`, `physics.hitbox-*`, `physics.noslow-*`, and `auto-ban.*` settings. For Paper's built-in ore obfuscation, merge [`paper/paper-world-defaults-antixray.yml`](paper/paper-world-defaults-antixray.yml) into your server's `config/paper-world-defaults.yml`.
 - **Fabric:** Configuration JSON files are created under `config/mlac/` on first launch.
 - Custom models can be supplied without rebuilding by placing `model.onnx` or `model_weights.json` inside the plugin/mod data directory.
 
@@ -120,8 +122,11 @@ Legacy 34-feature live windows are zero-padded to 38 features automatically by `
 - **Parity:** PyTorch vs ONNX Runtime max abs diff `1.19e-07`.
 
 ### Performance & Integration Benchmark (`v1.9.6`, Paper `26.4.1`)
-- **ONNX Runtime throughput:** `~91–177 µs` per 64×38 inference on 2 threads (`queue-capacity: 1024`).
-- **500-player synchronized burst:** `peakQ=54/1024`, tick `p50=0.569 ms` / `p95=1.632 ms` / `max=2.425 ms`, **`0` dropped windows (`0.0%`)**, `~13 MB` heap.
+- **ONNX Runtime throughput (dynamic batching, `batchMaxSize=32, batchWaitMs=0`):**
+  - Raw Java `OnnxInferenceEngine` (1 intra-op thread): `14.6k win/s` (`68.6 µs/win`) at `batch=1` → **`21.1k win/s` (`47.3 µs/win`, +45%)** at `batch=32` (exact `0.0` batch-vs-single parity).
+  - End-to-end `AsyncAntiCheatEngine` bursts (10 waves, 2 workers, `queue-capacity: 1024`): **50 players** `32.8ms → 16.5ms` (**1.99×**), **100 players** `43.4ms → 32.3ms` (**1.34×**), **250 players** `107.3ms → 74.3ms` (**1.44×**), **500 players** `204.2ms → 141.7ms` (**1.44×**, `35.3k win/s`), reducing JNI calls from `5,000` to `169` (~29.6× fewer).
+  - Slim JAR `PureJavaInferenceEngine` fallback reference: `~675 win/s` (`~1.48 ms/win`).
+- **500-player synchronized burst (prior `batch=1` baseline):** `peakQ=54/1024`, tick `p50=0.569 ms` / `p95=1.632 ms` / `max=2.425 ms`, **`0` dropped windows (`0.0%`)**, `~13 MB` heap.
 - **Real world-geometry Anti-ESP raycasts (`500` players, `625` chunks):** sub-millisecond (`0.11–0.77 ms`/update) up to `maxRaycasts=512`.
 - **`ChunkBaitInjector` section rewriting (4 threads, `500` chunks):** `p50=37 µs`, `max=2.00 ms`, `0` errors.
 

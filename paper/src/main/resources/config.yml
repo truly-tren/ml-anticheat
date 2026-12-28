@@ -5,6 +5,8 @@
 inference-stride: 10
 inference-threads: 2
 queue-capacity: 1024
+batch-max-size: 32
+batch-wait-ms: 0
 
 thresholds:
   alert-window-prob: 0.85

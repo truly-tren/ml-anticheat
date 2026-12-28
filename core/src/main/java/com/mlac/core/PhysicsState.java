@@ -530,6 +530,7 @@ public final class PhysicsState {
 
     /**
      * Checks NoSlow cheats: sustained high ground speed while actively using an item
+     * whose vanilla {@code UseEffects} component actually slows the player down
      * (eating, drinking, shield blocking, bow/crossbow charging).
      */
     public String checkNoSlow(
@@ -545,14 +546,45 @@ public final class PhysicsState {
         float serverMspt,
         long nowMs
     ) {
+        return checkNoSlow(
+            cfg, usingItem, ticksUsingItem, serverGround, inLiquid, isGliding, isVehicle,
+            speedAmp, pingMs, serverMspt, nowMs, 0.2f, false
+        );
+    }
+
+    /**
+     * Component-aware NoSlow check honoring MC 26.4.1 {@code DataComponents.USE_EFFECTS}.
+     * Items that allow full-speed use or sprinting while held (such as spears, which set
+     * {@code canSprint=true, speedMultiplier=1.0f}) are exempt and reset the streak.
+     */
+    public String checkNoSlow(
+        PhysicsConfig cfg,
+        boolean usingItem,
+        int ticksUsingItem,
+        boolean serverGround,
+        boolean inLiquid,
+        boolean isGliding,
+        boolean isVehicle,
+        int speedAmp,
+        float pingMs,
+        float serverMspt,
+        long nowMs,
+        float useSpeedMultiplier,
+        boolean useCanSprint
+    ) {
         if (!cfg.enabled || !cfg.noSlowEnabled || !usingItem || ticksUsingItem < cfg.noSlowMinUseTicks
             || !serverGround || inLiquid || isGliding || isVehicle
-            || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace) {
+            || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace
+            || Float.isNaN(useSpeedMultiplier) || useCanSprint || useSpeedMultiplier >= 0.95f) {
             noSlowStreak = 0;
             return null;
         }
+        float clampedUseMult = Math.max(0.0f, Math.min(1.0f, useSpeedMultiplier));
+        double baseMaxUseSpeed = clampedUseMult > 0.2f
+            ? (0.19 + (clampedUseMult - 0.2) * 0.22)
+            : 0.19;
         double speedMult = 1.0 + (speedAmp >= 0 ? 0.25 * (speedAmp + 1) : 0.0);
-        double maxUseSpeed = 0.19 * speedMult + (pingMs > 150f ? 0.04 : 0.0);
+        double maxUseSpeed = baseMaxUseSpeed * speedMult + (pingMs > 150f ? 0.04 : 0.0);
         if (lastHorizSpeed > maxUseSpeed) {
             noSlowStreak++;
             if (noSlowStreak >= Math.max(1, cfg.noSlowStreak) && (nowMs - lastNoSlowAlertMs) >= cfg.alertCooldownMs) {

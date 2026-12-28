@@ -337,4 +337,78 @@ final class QueueCoalescingUnitTest {
             Files.walk(tmp).sorted(Comparator.reverseOrder()).forEach(f -> f.toFile().delete());
         }
     }
+
+    @Test
+    void dynamicBatchingCoalescesMultiplePlayersAndHandlesBatchFallback() throws Exception {
+        ScoringConfig cfg = new ScoringConfig();
+        cfg.inferenceThreads = 1;
+        cfg.queueCapacity = 256;
+        cfg.batchMaxSize = 32;
+        cfg.batchWaitMs = 5;
+
+        AtomicInteger batchCalls = new AtomicInteger();
+        AtomicInteger maxSeenBatch = new AtomicInteger();
+        ConcurrentHashMap<Integer, AtomicInteger> scoredTags = new ConcurrentHashMap<>();
+        InferenceEngine batchedMock = new InferenceEngine() {
+            @Override public float predict(float[] w) {
+                scoredTags.computeIfAbsent((int) w[0], k -> new AtomicInteger()).incrementAndGet();
+                return 0.05f;
+            }
+            @Override public float[] predictBatch(float[][] windows) {
+                batchCalls.incrementAndGet();
+                maxSeenBatch.accumulateAndGet(windows.length, Math::max);
+                float[] out = new float[windows.length];
+                for (int i = 0; i < windows.length; i++) {
+                    scoredTags.computeIfAbsent((int) windows[i][0], k -> new AtomicInteger()).incrementAndGet();
+                    out[i] = 0.05f;
+                }
+                return out;
+            }
+            @Override public int preferredBatchSize() { return 32; }
+            @Override public String backendName() { return "mock-batched"; }
+        };
+
+        try (AsyncAntiCheatEngine engine = new AsyncAntiCheatEngine(batchedMock, cfg, null, s -> {}, e -> {}, e -> {})) {
+            for (int i = 0; i < 64; i++) {
+                PlayerTelemetryState st = engine.getOrCreate(UUID.randomUUID(), "B" + i);
+                engine.submitWindow(st, taggedWindow(i), 20f, 8f);
+            }
+            long deadline = System.currentTimeMillis() + 3_000L;
+            while (engine.status().inferencesRun() < 64 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(64, engine.status().inferencesRun());
+            assertEquals(64, scoredTags.size());
+            assertTrue(batchCalls.get() >= 2 && batchCalls.get() <= 4,
+                "Expected 64 players to execute in ~2-4 batches, got " + batchCalls.get());
+            assertTrue(maxSeenBatch.get() >= 16, "Expected large batch size, maxSeen=" + maxSeenBatch.get());
+            assertTrue(engine.avgBatchSize() >= 16.0, "Expected high avg batch size, got " + engine.avgBatchSize());
+        }
+
+        // If predictBatch throws, worker must fall back cleanly to per-window predict()
+        AtomicInteger singleFallbacks = new AtomicInteger();
+        InferenceEngine flakyBatch = new InferenceEngine() {
+            @Override public float predict(float[] w) {
+                singleFallbacks.incrementAndGet();
+                return 0.05f;
+            }
+            @Override public float[] predictBatch(float[][] windows) {
+                throw new RuntimeException("simulated batch failure");
+            }
+            @Override public int preferredBatchSize() { return 16; }
+            @Override public String backendName() { return "mock-flaky"; }
+        };
+        try (AsyncAntiCheatEngine engine = new AsyncAntiCheatEngine(flakyBatch, cfg, null, s -> {}, e -> {}, e -> {})) {
+            for (int i = 0; i < 8; i++) {
+                PlayerTelemetryState st = engine.getOrCreate(UUID.randomUUID(), "F" + i);
+                engine.submitWindow(st, taggedWindow(i), 20f, 8f);
+            }
+            long deadline = System.currentTimeMillis() + 3_000L;
+            while (engine.status().inferencesRun() < 8 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(8, engine.status().inferencesRun());
+            assertTrue(singleFallbacks.get() >= 8);
+        }
+    }
 }

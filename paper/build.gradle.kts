@@ -32,6 +32,21 @@ tasks.shadowJar {
     exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
 }
 
+val slimJar = tasks.register<com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar>("slimJar") {
+    group = "build"
+    description = "Assembles a slim Paper plugin jar without the ONNX Runtime dependency (uses pure-Java fallback)."
+    archiveBaseName.set("ml-anticheat-paper")
+    archiveClassifier.set("slim")
+    from(sourceSets.main.get().output)
+    configurations = listOf(project.configurations.runtimeClasspath.get())
+    dependencies {
+        exclude(dependency("com.google.code.gson:gson"))
+        exclude(dependency("com.microsoft.onnxruntime:onnxruntime"))
+    }
+    mergeServiceFiles()
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
+}
+
 tasks.build {
-    dependsOn(tasks.shadowJar)
+    dependsOn(tasks.shadowJar, slimJar)
 }

@@ -47,3 +47,28 @@ tasks.jar {
         include("mlac/**")
     }
 }
+
+val slimJar = tasks.register<Jar>("slimJar") {
+    group = "build"
+    description = "Assembles a slim Fabric mod jar without the nested ONNX Runtime jar (uses pure-Java fallback)."
+    dependsOn(tasks.jar)
+    archiveBaseName.set("ml-anticheat-fabric")
+    archiveClassifier.set("slim")
+    from(zipTree(tasks.jar.get().archiveFile)) {
+        exclude("META-INF/jars/onnxruntime-*.jar")
+        exclude("fabric.mod.json")
+    }
+    val modJsonSrc = tasks.jar.get().archiveFile
+    from(zipTree(modJsonSrc).matching { include("fabric.mod.json") }) {
+        filter { line ->
+            // Strip nested onnxruntime entry from Fabric jar-in-jar metadata
+            line.replace(Regex(",\\s*\\{\"file\":\"META-INF/jars/onnxruntime-[^\"]+\\.jar\"}"), "")
+                .replace(Regex("\\{\"file\":\"META-INF/jars/onnxruntime-[^\"]+\\.jar\"},\\s*"), "")
+                .replace(Regex("\"jars\":\\[\\{\"file\":\"META-INF/jars/onnxruntime-[^\"]+\\.jar\"}],?"), "")
+        }
+    }
+}
+
+tasks.build {
+    dependsOn(slimJar)
+}

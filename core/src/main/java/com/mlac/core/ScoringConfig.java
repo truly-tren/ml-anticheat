@@ -12,6 +12,9 @@ public final class ScoringConfig {
     // Async worker pool scaling (for high player counts)
     public int inferenceThreads = Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() / 2));
     public int queueCapacity = 1024;
+    // Dynamic batching settings (used by backends that report preferredBatchSize() > 1)
+    public int batchMaxSize = 32;
+    public int batchWaitMs = 0;
 
     // Alert and punishment thresholds on the aggregated score / buffer
     public float alertWindowProb = 0.85f;

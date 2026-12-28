@@ -53,6 +53,7 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.UseEffects;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.ClipContext;
@@ -324,8 +325,8 @@ public final class MlAntiCheatFabric implements ModInitializer {
                         AutoBanEngine.StatusSnapshot ab = AUTO_BAN_ENGINE.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
-                            s.backend(), s.trackedPlayers(), s.inferencesRun(), s.coalescedWindows(), s.droppedWindows(),
+                            "[MLAC] backend=%s players=%d inferences=%d batches=%d(avg=%.1f) coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
+                            s.backend(), s.trackedPlayers(), s.inferencesRun(), ENGINE.batchesRun(), ENGINE.avgBatchSize(), s.coalescedWindows(), s.droppedWindows(),
                             s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.maxWaitMicros() / 1000.0,
                             s.queueDepth(), s.peakQueueDepth(),
                             mspt, ANTI_ESP != null ? ANTI_ESP.totalHiddenPairs() : 0,
@@ -450,12 +451,16 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
             }
 
-            // Deterministic NoSlow check (eating/drinking/shielding/bow charging at high ground speed)
+            // Deterministic NoSlow check (honors MC 26.4.1 DataComponents.USE_EFFECTS so spears/full-speed items never false-flag)
+            ItemStack useItem = sp.getUseItem();
+            boolean usingItem = sp.isUsingItem() && !useItem.isEmpty();
+            UseEffects useEffects = usingItem ? useItem.getOrDefault(DataComponents.USE_EFFECTS, UseEffects.DEFAULT) : UseEffects.DEFAULT;
             String noSlowAlert = st.getPhysics().checkNoSlow(
                 PHYSICS_CONFIG,
-                sp.isUsingItem(), sp.getTicksUsingItem(),
+                usingItem, sp.getTicksUsingItem(),
                 serverGround, inLiquid, isGliding, isVehicle,
-                speedAmp, pingMs, mspt, nowMs
+                speedAmp, pingMs, mspt, nowMs,
+                useEffects.speedMultiplier(), useEffects.canSprint()
             );
             if (noSlowAlert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), noSlowAlert, pingMs, mspt);
