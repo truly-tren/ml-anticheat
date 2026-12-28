@@ -42,8 +42,8 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Read-only Mixin hooking ServerGamePacketListenerImpl for exact parity with PaperMC NMS telemetry.
- * Never cancels or modifies packets, guaranteeing zero ghost blocks and zero false setbacks.
+ * Mixin hooking ServerGamePacketListenerImpl for exact parity with PaperMC NMS telemetry,
+ * cancelling clearly violating attacks (Reach/Hitboxes/Honeypot ESP) and breaks (FastBreak/bait ore).
  */
 @Mixin(ServerGamePacketListenerImpl.class)
 public abstract class ServerGamePacketListenerImplMixin {
@@ -63,7 +63,7 @@ public abstract class ServerGamePacketListenerImplMixin {
         );
     }
 
-    @Inject(method = "handleAttack", at = @At("HEAD"))
+    @Inject(method = "handleAttack", at = @At("HEAD"), cancellable = true)
     private void mlac$onAttack(ServerboundAttackPacket packet, CallbackInfo ci) {
         if (player == null || !player.level().getServer().isSameThread()) return;
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
@@ -82,6 +82,9 @@ public abstract class ServerGamePacketListenerImplMixin {
                 float mspt = player.level().getServer().getCurrentSmoothedTickTime();
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), espHit, ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
+            }
+            if (MlAntiCheatFabric.getPhysicsConfig().cancelViolations) {
+                ci.cancel();
             }
             return;
         }
@@ -112,12 +115,16 @@ public abstract class ServerGamePacketListenerImplMixin {
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), hbAlert, ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, hbAlert, ping, mspt);
             }
+            if (MlAntiCheatFabric.getPhysicsConfig().cancelViolations
+                && (st.getPhysics().wasLastReachViolated() || st.getPhysics().wasLastHitboxViolated())) {
+                ci.cancel();
+            }
         } else {
             st.onAttack(0f, 0f);
         }
     }
 
-    @Inject(method = "handlePlayerAction", at = @At("HEAD"))
+    @Inject(method = "handlePlayerAction", at = @At("HEAD"), cancellable = true)
     private void mlac$onPlayerAction(ServerboundPlayerActionPacket packet, CallbackInfo ci) {
         if (player == null || !player.level().getServer().isSameThread()) return;
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
@@ -145,6 +152,10 @@ public abstract class ServerGamePacketListenerImplMixin {
                 float mspt = level.getServer().getCurrentSmoothedTickTime();
                 MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), reaction.alertDetail(), ping, mspt);
                 MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
+                if (MlAntiCheatFabric.getPhysicsConfig().cancelViolations) {
+                    ci.cancel();
+                    return;
+                }
             }
 
             // Track player's actual mined ore preference so bait veins adapt naturally
@@ -182,6 +193,11 @@ public abstract class ServerGamePacketListenerImplMixin {
                 if (brkAlert != null) {
                     MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), brkAlert, ping, mspt);
                     MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, brkAlert, ping, mspt);
+                }
+                if (MlAntiCheatFabric.getPhysicsConfig().cancelViolations && st.getPhysics().wasLastFastBreakViolated()) {
+                    BlockPos pos = packet.getPos();
+                    player.connection.send(new ClientboundBlockUpdatePacket(pos, player.level().getBlockState(pos)));
+                    ci.cancel();
                 }
             }
         } else if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {

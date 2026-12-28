@@ -87,8 +87,10 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import io.papermc.paper.event.player.PrePlayerAttackEntityEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -540,6 +542,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         emitPhysicsAlert(sp.getGameProfile().name(), espHit, ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_ATTACK, espHit, ping, mspt);
                     }
+                    if (physicsConfig.cancelViolations) {
+                        st.getPhysics().markCancelAttack(entityId, System.currentTimeMillis());
+                    }
                     return;
                 }
                 Entity target = sp.level().getEntity(entityId);
@@ -569,6 +574,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         emitPhysicsAlert(sp.getGameProfile().name(), hbAlert, ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, hbAlert, ping, mspt);
                     }
+                    if (physicsConfig.cancelViolations
+                        && (st.getPhysics().wasLastReachViolated() || st.getPhysics().wasLastHitboxViolated())) {
+                        st.getPhysics().markCancelAttack(entityId, atkNowMs);
+                    }
                 } else {
                     st.onAttack(0f, 0f);
                 }
@@ -595,6 +604,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         float mspt = level.getServer().getCurrentSmoothedTickTime();
                         emitPhysicsAlert(sp.getGameProfile().name(), reaction.alertDetail(), ping, mspt);
                         recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ORE_HIT, reaction.alertDetail(), ping, mspt);
+                        if (physicsConfig.cancelViolations) {
+                            st.getPhysics().markCancelBreak(pos.getX(), pos.getY(), pos.getZ(), nowMs);
+                        }
                     }
 
                     // Track player's actual mined ore preference so bait veins adapt naturally
@@ -624,17 +636,22 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     if (st.onStopBreak()) {
                         float ping = st.getEffectivePingMs(sp.connection.latency());
                         float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                        long brkNowMs = System.currentTimeMillis();
                         String brkAlert = st.getPhysics().checkFastBreak(
                             physicsConfig,
                             st.getLastBreakActualTicks(),
                             st.getLastBreakExpectedTicks(),
                             ping,
                             mspt,
-                            System.currentTimeMillis()
+                            brkNowMs
                         );
                         if (brkAlert != null) {
                             emitPhysicsAlert(sp.getGameProfile().name(), brkAlert, ping, mspt);
                             recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, brkAlert, ping, mspt);
+                        }
+                        if (physicsConfig.cancelViolations && st.getPhysics().wasLastFastBreakViolated()) {
+                            st.getPhysics().markCancelBreak(pos.getX(), pos.getY(), pos.getZ(), brkNowMs);
+                            sp.connection.send(new ClientboundBlockUpdatePacket(pos, sp.level().getBlockState(pos)));
                         }
                     }
                 });
@@ -750,6 +767,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 emitPhysicsAlert(sp.getGameProfile().name(), elytraAlert, pingMs, mspt);
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
             }
+            if (physicsConfig.cancelViolations && st.getPhysics().wasLastElytraViolated()) {
+                sp.stopFallFlying();
+            }
 
             // Deterministic NoSlow check (honors MC 26.4.1 DataComponents.USE_EFFECTS so spears/full-speed items never false-flag)
             ItemStack useItem = sp.getUseItem();
@@ -765,6 +785,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             if (noSlowAlert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), noSlowAlert, pingMs, mspt);
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, noSlowAlert, pingMs, mspt);
+            }
+            if (physicsConfig.cancelViolations && physicsConfig.enableSetback
+                && st.getPhysics().wasLastNoSlowViolated() && st.getPhysics().hasSafePos()) {
+                sp.teleportTo(st.getPhysics().getSafeX(), st.getPhysics().getSafeY(), st.getPhysics().getSafeZ());
+                st.getPhysics().grantGrace(6);
             }
 
             // Conservative blatant-only Velocity / Anti-KB check (queries world collision only while a KB packet is pending)
@@ -1219,6 +1244,28 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         if (autoBanEngine != null) autoBanEngine.grantPlayerGrace(event.getPlayer().getUniqueId(), 3_000L, System.currentTimeMillis());
     }
 
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    public void onPreAttack(PrePlayerAttackEntityEvent event) {
+        if (!physicsConfig.enabled || !physicsConfig.cancelViolations) return;
+        PlayerTelemetryState st = engine.get(event.getPlayer().getUniqueId());
+        if (st == null) return;
+        int targetId = event.getAttacked().getEntityId();
+        if (st.getPhysics().consumeCancelAttack(targetId, System.currentTimeMillis())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent event) {
+        if (!physicsConfig.enabled || !physicsConfig.cancelViolations) return;
+        PlayerTelemetryState st = engine.get(event.getPlayer().getUniqueId());
+        if (st == null) return;
+        Block b = event.getBlock();
+        if (st.getPhysics().consumeCancelBreak(b.getX(), b.getY(), b.getZ(), System.currentTimeMillis())) {
+            event.setCancelled(true);
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityExplode(EntityExplodeEvent event) {
         handleWorldExplosion(event.getLocation(), event.blockList());
@@ -1301,6 +1348,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         pc.nofallEnforceDamage = getConfig().getBoolean("physics.nofall-enforce-damage", pc.nofallEnforceDamage);
         pc.flyEnabled = getConfig().getBoolean("physics.fly-enabled", pc.flyEnabled);
         pc.enableSetback = getConfig().getBoolean("physics.enable-setback", pc.enableSetback);
+        pc.cancelViolations = getConfig().getBoolean("physics.cancel-violations", pc.cancelViolations);
         pc.flyHoverMinAirTicks = getConfig().getInt("physics.fly-hover-min-air-ticks", pc.flyHoverMinAirTicks);
         pc.flyHoverStreak = getConfig().getInt("physics.fly-hover-streak", pc.flyHoverStreak);
         pc.flyAscendStreak = getConfig().getInt("physics.fly-ascend-streak", pc.flyAscendStreak);

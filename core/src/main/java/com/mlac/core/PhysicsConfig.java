@@ -14,6 +14,8 @@ public final class PhysicsConfig {
     // Fly / Hover / Ascend detection + optional safe-ground setback
     public boolean flyEnabled = true;
     public boolean enableSetback = true;
+    // Cancel/block violating attacks, breaks, timer bursts, ElytraFly, and NoSlow when detected
+    public boolean cancelViolations = true;
     public int flyHoverMinAirTicks = 14;
     public int flyHoverStreak = 8;
     public int flyAscendStreak = 3;

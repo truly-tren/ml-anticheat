@@ -36,9 +36,12 @@ physics:
   # Verify client onGround against real server block collisions & apply real fall damage
   nofall-enabled: true
   nofall-enforce-damage: true
-  # Instant Fly / Hover / Ascend detection + optional safe-ground setback
+  # Fly / Hover / Ascend detection + optional safe-ground setback
   fly-enabled: true
   enable-setback: true
+  # Cancel/block violating attacks (Reach/Hitboxes/ESP), impossible breaks (FastBreak/bait),
+  # Timer bursts, ElytraFly gliding, and NoSlow movement when detected
+  cancel-violations: true
   fly-hover-min-air-ticks: 14
   fly-hover-streak: 8
   fly-ascend-streak: 3

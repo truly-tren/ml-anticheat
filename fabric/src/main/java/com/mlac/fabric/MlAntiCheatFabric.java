@@ -450,6 +450,9 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 emitPhysicsAlert(sp.getGameProfile().name(), elytraAlert, pingMs, mspt);
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, elytraAlert, pingMs, mspt);
             }
+            if (PHYSICS_CONFIG.cancelViolations && st.getPhysics().wasLastElytraViolated()) {
+                sp.stopFallFlying();
+            }
 
             // Deterministic NoSlow check (honors MC 26.4.1 DataComponents.USE_EFFECTS so spears/full-speed items never false-flag)
             ItemStack useItem = sp.getUseItem();
@@ -465,6 +468,11 @@ public final class MlAntiCheatFabric implements ModInitializer {
             if (noSlowAlert != null) {
                 emitPhysicsAlert(sp.getGameProfile().name(), noSlowAlert, pingMs, mspt);
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.PHYSICS, noSlowAlert, pingMs, mspt);
+            }
+            if (PHYSICS_CONFIG.cancelViolations && PHYSICS_CONFIG.enableSetback
+                && st.getPhysics().wasLastNoSlowViolated() && st.getPhysics().hasSafePos()) {
+                sp.teleportTo(st.getPhysics().getSafeX(), st.getPhysics().getSafeY(), st.getPhysics().getSafeZ());
+                st.getPhysics().grantGrace(6);
             }
 
             // Conservative blatant-only Velocity / Anti-KB check (queries world collision only while a KB packet is pending)

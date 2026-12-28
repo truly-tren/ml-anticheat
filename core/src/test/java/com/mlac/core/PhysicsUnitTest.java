@@ -464,4 +464,74 @@ class PhysicsUnitTest {
         assertNotNull(hAlert, "Expected VELOCITY alert on 3 ignored horizontal blasts");
         assertTrue(hAlert.startsWith("VELOCITY ("));
     }
+
+    @Test
+    void violationCancellationStaysActiveDuringAlertCooldownAndCoversTimerAndElytra() {
+        PhysicsConfig cfg = new PhysicsConfig();
+        PhysicsState ps = new PhysicsState();
+        ps.reset(0, 64, 0, 0);
+        long t = 200_000L;
+
+        // 1. Reach violation cancels immediately AND continues cancelling during 2s alert cooldown
+        assertNotNull(ps.checkReach(cfg, 5.5f, 20f, 8f, t, 3.0f));
+        assertTrue(ps.wasLastReachViolated());
+        assertNull(ps.checkReach(cfg, 5.5f, 20f, 8f, t + 100L, 3.0f));
+        assertTrue(ps.wasLastReachViolated(), "Repeated reach hit during alert cooldown must still cancel");
+        assertNull(ps.checkReach(cfg, 2.5f, 20f, 8f, t + 200L, 3.0f));
+        assertFalse(ps.wasLastReachViolated());
+
+        // 2. Hitbox violation keeps cancelling subsequent bad rays during alert cooldown
+        for (int i = 0; i < 3; i++) {
+            ps.checkHitbox(cfg, 1.5f, 3.2f, 0f, 5f, 20f, 8f, t + i * 200L);
+        }
+        assertTrue(ps.wasLastHitboxViolated());
+        assertNull(ps.checkHitbox(cfg, 1.5f, 3.2f, 0f, 5f, 20f, 8f, t + 800L));
+        assertTrue(ps.wasLastHitboxViolated(), "Bad-ray hit during cooldown must still cancel");
+        assertNull(ps.checkHitbox(cfg, 0.0f, 3.0f, 0f, 5f, 20f, 8f, t + 900L));
+        assertFalse(ps.wasLastHitboxViolated());
+
+        // 3. FastBreak keeps cancelling impossible breaks during alert cooldown
+        ps.checkFastBreak(cfg, 2.0f, 18.0f, 20f, 8f, t);
+        assertNotNull(ps.checkFastBreak(cfg, 2.0f, 18.0f, 20f, 8f, t + 100L));
+        assertTrue(ps.wasLastFastBreakViolated());
+        assertNull(ps.checkFastBreak(cfg, 2.0f, 18.0f, 20f, 8f, t + 200L));
+        assertTrue(ps.wasLastFastBreakViolated(), "Impossible break during cooldown must still cancel");
+        assertNull(ps.checkFastBreak(cfg, 18.0f, 18.0f, 20f, 8f, t + 300L));
+        assertFalse(ps.wasLastFastBreakViolated());
+
+        // 4. Timer burst triggers setback when cancelViolations=true, alerts-only when false
+        PhysicsState timerHack = new PhysicsState();
+        timerHack.reset(0, 64, 0, 0);
+        boolean timerSetback = false;
+        for (int i = 0; i < 45; i++) {
+            timerHack.recordMovePacketTime(t + i * 30L); // ~33.3 pkt/s
+            var act = timerHack.tick(cfg, 0, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 30L);
+            if (act.setback()) timerSetback = true;
+        }
+        assertTrue(timerSetback, "Expected Timer burst to trigger safe setback when cancelViolations=true");
+
+        PhysicsConfig alertOnly = new PhysicsConfig();
+        alertOnly.cancelViolations = false;
+        PhysicsState timerAlertOnly = new PhysicsState();
+        timerAlertOnly.reset(0, 64, 0, 0);
+        boolean alertSeen = false;
+        for (int i = 0; i < 45; i++) {
+            timerAlertOnly.recordMovePacketTime(t + i * 30L);
+            var act = timerAlertOnly.tick(alertOnly, 0, 64, 0, true, true, false, false, false, false, false, false, false, -1, -1, false, 20f, 8f, t + i * 30L);
+            assertFalse(act.setback(), "Must not set back when cancelViolations=false");
+            if (act.alertDetail() != null && act.alertDetail().startsWith("TIMER")) alertSeen = true;
+        }
+        assertTrue(alertSeen);
+
+        // 5. consumeCancelAttack / consumeCancelBreak match exact entity/coords only once
+        ps.markCancelAttack(42, t);
+        assertFalse(ps.consumeCancelAttack(99, t + 10L));
+        assertTrue(ps.consumeCancelAttack(42, t + 10L));
+        assertFalse(ps.consumeCancelAttack(42, t + 20L));
+
+        ps.markCancelBreak(10, 64, -20, t);
+        assertFalse(ps.consumeCancelBreak(11, 64, -20, t + 10L));
+        assertTrue(ps.consumeCancelBreak(10, 64, -20, t + 10L));
+        assertFalse(ps.consumeCancelBreak(10, 64, -20, t + 20L));
+    }
 }

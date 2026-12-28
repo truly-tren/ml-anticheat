@@ -48,13 +48,25 @@ public final class PhysicsState {
 
     // Reach, Hitboxes, NoSlow & FastBreak
     private long lastReachAlertMs = -1_000_000L;
+    private boolean lastReachViolated = false;
     private int hitboxStreak = 0;
     private long lastHitboxFlagMs = -1_000_000L;
     private long lastHitboxAlertMs = -1_000_000L;
+    private long hitboxBlockUntilMs = 0L;
+    private boolean lastHitboxViolated = false;
     private int noSlowStreak = 0;
     private long lastNoSlowAlertMs = -1_000_000L;
+    private boolean lastNoSlowViolated = false;
     private int fastBreakStreak = 0;
     private long lastBreakAlertMs = -1_000_000L;
+    private long fastBreakBlockUntilMs = 0L;
+    private boolean lastFastBreakViolated = false;
+    private boolean lastElytraViolated = false;
+    private int pendingCancelAttackEntityId = -1;
+    private long pendingCancelAttackUntilMs = 0L;
+    private boolean hasPendingCancelBreak = false;
+    private int pendingCancelBreakX, pendingCancelBreakY, pendingCancelBreakZ;
+    private long pendingCancelBreakUntilMs = 0L;
 
     // Blatant Velocity / Anti-KB state (single pending KB window; never overwritten during spam hits)
     private boolean pendingVel = false;
@@ -92,13 +104,22 @@ public final class PhysicsState {
         this.elytraHoverStreak = 0;
         this.elytraClimbStreak = 0;
         this.elytraFireworkGraceTicks = 0;
+        this.lastElytraViolated = false;
         this.speedStreak = 0;
         this.pktHead = 0;
         this.pktCount = 0;
         this.timerStreak = 0;
+        this.lastReachViolated = false;
         this.hitboxStreak = 0;
+        this.hitboxBlockUntilMs = 0L;
+        this.lastHitboxViolated = false;
         this.noSlowStreak = 0;
+        this.lastNoSlowViolated = false;
         this.fastBreakStreak = 0;
+        this.fastBreakBlockUntilMs = 0L;
+        this.lastFastBreakViolated = false;
+        this.pendingCancelAttackEntityId = -1;
+        this.hasPendingCancelBreak = false;
         synchronized (this) {
             this.pendingVel = false;
             this.velocityStreak = 0;
@@ -155,6 +176,7 @@ public final class PhysicsState {
         if (elytraFireworkGraceTicks > 0) {
             elytraFireworkGraceTicks--;
         }
+        lastElytraViolated = false;
         if (!cfg.enabled || !cfg.flyEnabled || !isFallFlying || isAutoSpinAttack
             || serverGround || inLiquid || isVehicle || allowFlight || hasLevitation || hasSlowFalling
             || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace) {
@@ -179,14 +201,16 @@ public final class PhysicsState {
             elytraHoverStreak = Math.max(0, elytraHoverStreak - 2);
             elytraClimbStreak = Math.max(0, elytraClimbStreak - 2);
         }
-        if ((elytraHoverStreak >= 14 || elytraClimbStreak >= 16)
-            && (nowMs - lastFlyAlertMs) >= cfg.alertCooldownMs) {
+        if (elytraHoverStreak >= 14 || elytraClimbStreak >= 16) {
+            lastElytraViolated = true;
             String reason = elytraHoverStreak >= 14 ? "elytra-hover" : "elytra-climb";
             int streak = elytraHoverStreak >= 14 ? elytraHoverStreak : elytraClimbStreak;
             elytraHoverStreak = 0;
             elytraClimbStreak = 0;
-            lastFlyAlertMs = nowMs;
-            return "FLY (" + reason + ", streak=" + streak + "t, dy=" + round2(lastDy) + ")";
+            if ((nowMs - lastFlyAlertMs) >= cfg.alertCooldownMs) {
+                lastFlyAlertMs = nowMs;
+                return "FLY (" + reason + ", streak=" + streak + "t, dy=" + round2(lastDy) + ")";
+            }
         }
         return null;
     }
@@ -384,7 +408,7 @@ public final class PhysicsState {
                 }
 
                 if (hoverStreak >= cfg.flyHoverStreak || ascendStreak >= cfg.flyAscendStreak) {
-                    doSetback = cfg.enableSetback && hasSafePos;
+                    doSetback = cfg.cancelViolations && cfg.enableSetback && hasSafePos;
                     String reason = ascendStreak >= cfg.flyAscendStreak ? "ascend" : "hover";
                     if (nowMs - lastFlyAlertMs >= cfg.alertCooldownMs) {
                         lastFlyAlertMs = nowMs;
@@ -402,7 +426,7 @@ public final class PhysicsState {
                 if (airTicks >= 4 && horizSpeed > maxAirSpeed) {
                     speedStreak++;
                     if (speedStreak >= cfg.speedStreak) {
-                        doSetback = doSetback || (cfg.enableSetback && hasSafePos);
+                        doSetback = doSetback || (cfg.cancelViolations && cfg.enableSetback && hasSafePos);
                         if (nowMs - lastSpeedAlertMs >= cfg.alertCooldownMs) {
                             lastSpeedAlertMs = nowMs;
                             alert = "SPEED (air=" + round2(horizSpeed) + "b/t > " + round2(maxAirSpeed) + ")";
@@ -423,10 +447,13 @@ public final class PhysicsState {
                 double pps = (pktCount - 1) * 1000.0 / elapsedMs;
                 if (pps > cfg.maxMovePacketsPerSec) {
                     timerStreak++;
-                    if (timerStreak >= 6 && nowMs - lastTimerAlertMs >= cfg.alertCooldownMs) {
-                        lastTimerAlertMs = nowMs;
-                        if (alert == null) {
-                            alert = "TIMER (" + round1(pps) + " pkt/s)";
+                    if (timerStreak >= 6) {
+                        doSetback = doSetback || (cfg.cancelViolations && cfg.enableSetback && hasSafePos);
+                        if (nowMs - lastTimerAlertMs >= cfg.alertCooldownMs) {
+                            lastTimerAlertMs = nowMs;
+                            if (alert == null) {
+                                alert = "TIMER (" + round1(pps) + " pkt/s)";
+                            }
                         }
                         timerStreak = 0;
                     }
@@ -462,6 +489,7 @@ public final class PhysicsState {
      * Skips cleanly during server lag spikes to avoid false positives.
      */
     public String checkReach(PhysicsConfig cfg, float eyeToBoxDist, float pingMs, float serverMspt, long nowMs, float allowedBaseReach) {
+        lastReachViolated = false;
         if (!cfg.enabled || !cfg.reachEnabled || serverMspt > cfg.maxMsptGrace) return null;
         float baseLimit = pingMs > 180f ? cfg.maxReachHighPing : cfg.maxReach;
         float extra = Math.max(0f, allowedBaseReach - 3.0f);
@@ -474,9 +502,12 @@ public final class PhysicsState {
             ? Math.min(1.85f, Math.max(launchMargin, speedMargin) + Math.min(launchMargin, speedMargin) * 0.25f)
             : speedMargin;
         float limit = baseLimit + extra + motionMargin;
-        if (eyeToBoxDist > limit && (nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
-            lastReachAlertMs = nowMs;
-            return "REACH (" + round2(eyeToBoxDist) + "b > " + round2(limit) + "b)";
+        if (eyeToBoxDist > limit) {
+            lastReachViolated = true;
+            if ((nowMs - lastReachAlertMs) >= cfg.alertCooldownMs) {
+                lastReachAlertMs = nowMs;
+                return "REACH (" + round2(eyeToBoxDist) + "b > " + round2(limit) + "b)";
+            }
         }
         return null;
     }
@@ -495,6 +526,7 @@ public final class PhysicsState {
         float serverMspt,
         long nowMs
     ) {
+        lastHitboxViolated = false;
         if (!cfg.enabled || !cfg.hitboxEnabled || serverMspt > cfg.maxMsptGrace) {
             return null;
         }
@@ -516,11 +548,15 @@ public final class PhysicsState {
             lastHitboxFlagMs = nowMs;
             // Massive impossible expansion counts faster
             hitboxStreak += (rayMissDist > limit + 1.1f) ? 2 : 1;
-            if (hitboxStreak >= Math.max(1, cfg.hitboxStreak) && (nowMs - lastHitboxAlertMs) >= cfg.alertCooldownMs) {
-                lastHitboxAlertMs = nowMs;
-                int s = hitboxStreak;
-                hitboxStreak = 0;
-                return "HITBOX (miss=" + round2(rayMissDist) + "b > " + round2(limit) + "b, streak=" + s + ")";
+            if (hitboxStreak >= Math.max(1, cfg.hitboxStreak) || nowMs < hitboxBlockUntilMs) {
+                lastHitboxViolated = true;
+                hitboxBlockUntilMs = nowMs + 2_500L;
+                if ((nowMs - lastHitboxAlertMs) >= cfg.alertCooldownMs) {
+                    lastHitboxAlertMs = nowMs;
+                    int s = hitboxStreak;
+                    hitboxStreak = 0;
+                    return "HITBOX (miss=" + round2(rayMissDist) + "b > " + round2(limit) + "b, streak=" + s + ")";
+                }
             }
         } else {
             hitboxStreak = Math.max(0, hitboxStreak - 1);
@@ -572,6 +608,7 @@ public final class PhysicsState {
         float useSpeedMultiplier,
         boolean useCanSprint
     ) {
+        lastNoSlowViolated = false;
         if (!cfg.enabled || !cfg.noSlowEnabled || !usingItem || ticksUsingItem < cfg.noSlowMinUseTicks
             || !serverGround || inLiquid || isGliding || isVehicle
             || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace
@@ -587,11 +624,14 @@ public final class PhysicsState {
         double maxUseSpeed = baseMaxUseSpeed * speedMult + (pingMs > 150f ? 0.04 : 0.0);
         if (lastHorizSpeed > maxUseSpeed) {
             noSlowStreak++;
-            if (noSlowStreak >= Math.max(1, cfg.noSlowStreak) && (nowMs - lastNoSlowAlertMs) >= cfg.alertCooldownMs) {
-                lastNoSlowAlertMs = nowMs;
-                int s = noSlowStreak;
-                noSlowStreak = 0;
-                return "NOSLOW (speed=" + round2(lastHorizSpeed) + "b/t > " + round2(maxUseSpeed) + ", streak=" + s + "t)";
+            if (noSlowStreak >= Math.max(1, cfg.noSlowStreak)) {
+                lastNoSlowViolated = true;
+                if ((nowMs - lastNoSlowAlertMs) >= cfg.alertCooldownMs) {
+                    lastNoSlowAlertMs = nowMs;
+                    int s = noSlowStreak;
+                    noSlowStreak = 0;
+                    return "NOSLOW (speed=" + round2(lastHorizSpeed) + "b/t > " + round2(maxUseSpeed) + ", streak=" + s + "t)";
+                }
             }
         } else {
             noSlowStreak = Math.max(0, noSlowStreak - 1);
@@ -736,6 +776,7 @@ public final class PhysicsState {
      * Checks FastBreak with server-lag ({@code serverMspt}) grace and mild ping tolerance.
      */
     public String checkFastBreak(PhysicsConfig cfg, float actualTicks, float expectedTicks, float pingMs, float serverMspt, long nowMs) {
+        lastFastBreakViolated = false;
         if (!cfg.enabled || !cfg.fastBreakEnabled) return null;
         if (serverMspt > cfg.maxMsptGrace) {
             fastBreakStreak = Math.max(0, fastBreakStreak - 1);
@@ -753,15 +794,59 @@ public final class PhysicsState {
         float ratio = actualTicks / expectedTicks;
         if (ratio < minRatio) {
             fastBreakStreak++;
-            if (fastBreakStreak >= cfg.fastBreakStreak && (nowMs - lastBreakAlertMs) >= cfg.alertCooldownMs) {
-                lastBreakAlertMs = nowMs;
-                fastBreakStreak = 0;
-                return "FASTBREAK (ratio=" + round2(ratio) + ", " + round1(actualTicks) + "/" + round1(expectedTicks) + "t)";
+            if (fastBreakStreak >= cfg.fastBreakStreak || nowMs < fastBreakBlockUntilMs) {
+                lastFastBreakViolated = true;
+                fastBreakBlockUntilMs = nowMs + 2_500L;
+                if ((nowMs - lastBreakAlertMs) >= cfg.alertCooldownMs) {
+                    lastBreakAlertMs = nowMs;
+                    fastBreakStreak = 0;
+                    return "FASTBREAK (ratio=" + round2(ratio) + ", " + round1(actualTicks) + "/" + round1(expectedTicks) + "t)";
+                }
             }
         } else {
             fastBreakStreak = Math.max(0, fastBreakStreak - 1);
         }
         return null;
+    }
+
+    public boolean wasLastReachViolated() { return lastReachViolated; }
+    public boolean wasLastHitboxViolated() { return lastHitboxViolated; }
+    public boolean wasLastFastBreakViolated() { return lastFastBreakViolated; }
+    public boolean wasLastNoSlowViolated() { return lastNoSlowViolated; }
+    public boolean wasLastElytraViolated() { return lastElytraViolated; }
+    public boolean hasSafePos() { return hasSafePos; }
+    public double getSafeX() { return safeX; }
+    public double getSafeY() { return safeY; }
+    public double getSafeZ() { return safeZ; }
+
+    public synchronized void markCancelAttack(int entityId, long nowMs) {
+        this.pendingCancelAttackEntityId = entityId;
+        this.pendingCancelAttackUntilMs = nowMs + 1_000L;
+    }
+
+    public synchronized boolean consumeCancelAttack(int entityId, long nowMs) {
+        if (pendingCancelAttackEntityId == entityId && nowMs <= pendingCancelAttackUntilMs) {
+            pendingCancelAttackEntityId = -1;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized void markCancelBreak(int x, int y, int z, long nowMs) {
+        this.hasPendingCancelBreak = true;
+        this.pendingCancelBreakX = x;
+        this.pendingCancelBreakY = y;
+        this.pendingCancelBreakZ = z;
+        this.pendingCancelBreakUntilMs = nowMs + 1_000L;
+    }
+
+    public synchronized boolean consumeCancelBreak(int x, int y, int z, long nowMs) {
+        if (hasPendingCancelBreak && nowMs <= pendingCancelBreakUntilMs
+            && pendingCancelBreakX == x && pendingCancelBreakY == y && pendingCancelBreakZ == z) {
+            hasPendingCancelBreak = false;
+            return true;
+        }
+        return false;
     }
 
     private void updateLastPos(double x, double y, double z) {
