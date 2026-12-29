@@ -280,6 +280,32 @@ public final class PlayerTelemetryState {
         boolean hasLevitation, boolean hasSlowFalling, boolean inSpecialBlock, boolean hurtActive,
         int evalStride
     ) {
+        return flushTick(
+            fallbackX, fallbackY, fallbackZ,
+            fallbackYaw, fallbackPitch,
+            fallbackOnGround,
+            inLiquid, onClimbable, isGliding, isVehicle,
+            sprinting, sneaking,
+            speedMod, jumpMod,
+            pingMs, serverMspt,
+            hasLevitation, hasSlowFalling, inSpecialBlock, hurtActive,
+            false, 1.0f, physics.getPendingVelMag(),
+            evalStride
+        );
+    }
+
+    public synchronized boolean flushTick(
+        double fallbackX, double fallbackY, double fallbackZ,
+        float fallbackYaw, float fallbackPitch,
+        boolean fallbackOnGround,
+        boolean inLiquid, boolean onClimbable, boolean isGliding, boolean isVehicle,
+        boolean sprinting, boolean sneaking,
+        float speedMod, float jumpMod,
+        float pingMs, float serverMspt,
+        boolean hasLevitation, boolean hasSlowFalling, boolean inSpecialBlock, boolean hurtActive,
+        boolean isUsingItem, float useSpeedMult, float expectedVelMag,
+        int evalStride
+    ) {
         serverTickCounter++;
 
         double curX = pendingHasPos ? pendingX : fallbackX;
@@ -390,6 +416,9 @@ public final class PlayerTelemetryState {
         ring[base + FeatureSchema.F_HAS_SLOW_FALLING] = hasSlowFalling ? 1f : 0f;
         ring[base + FeatureSchema.F_IN_SPECIAL_BLOCK] = inSpecialBlock ? 1f : 0f;
         ring[base + FeatureSchema.F_HURT_ACTIVE] = hurtActive ? 1f : 0f;
+        ring[base + FeatureSchema.F_IS_USING_ITEM] = isUsingItem ? 1f : 0f;
+        ring[base + FeatureSchema.F_USE_SPEED_MULT] = FeatureSchema.clamp(isUsingItem ? useSpeedMult : 1.0f, 0f, 1.0f);
+        ring[base + FeatureSchema.F_EXPECTED_VEL_MAG] = FeatureSchema.clamp(expectedVelMag, 0f, 4.0f);
 
         // Advance kinematic state
         lastX = curX;

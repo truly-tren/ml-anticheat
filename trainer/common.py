@@ -8,7 +8,8 @@ from __future__ import annotations
 import numpy as np
 
 WINDOW_SIZE = 64
-NUM_FEATURES = 38
+NUM_FEATURES = 41
+LEGACY_NUM_FEATURES_38 = 38
 LEGACY_NUM_FEATURES = 34
 PURGE_GAP = 7  # >= 64 ticks / 10-tick stride (zero shared ticks across boundaries)
 
@@ -22,6 +23,7 @@ F_BRK_RATIO, F_BRK_DONE, F_BRK_CAD = 24, 25, 26
 F_PLC_SNAP, F_PLC_FLAG, F_SLOT = 27, 28, 29
 F_PING, F_MSPT, F_PKT_INT, F_PKTS_TICK = 30, 31, 32, 33
 F_LEVITATION, F_SLOW_FALL, F_SPECIAL_BLOCK, F_HURT = 34, 35, 36, 37
+F_IS_USING_ITEM, F_USE_SPEED_MULT, F_EXPECTED_VEL_MAG = 38, 39, 40
 
 
 def blocked_temporal_split(

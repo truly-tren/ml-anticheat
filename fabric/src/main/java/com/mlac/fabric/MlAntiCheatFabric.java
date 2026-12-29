@@ -81,6 +81,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
     private static AutoBanConfig AUTO_BAN_CONFIG;
     private static AutoBanEngine AUTO_BAN_ENGINE;
     private static AntiEspState ANTI_ESP;
+    private static final FabricAntiEspController ANTI_ESP_CONTROLLER = new FabricAntiEspController();
     private static int ANTI_ESP_TICK_COUNTER = 0;
     private static int EVIDENCE_EVICT_COUNTER = 0;
     private static MinecraftServer SERVER;
@@ -106,10 +107,10 @@ public final class MlAntiCheatFabric implements ModInitializer {
     @Override
     public void onInitialize() {
         Path dataDir = FabricLoader.getInstance().getConfigDir().resolve("mlac");
-        CONFIG = loadOrCreateConfig(dataDir);
-        PHYSICS_CONFIG = loadOrCreatePhysicsConfig(dataDir);
-        AUTO_BAN_CONFIG = loadOrCreateAutoBanConfig(dataDir);
-        ANTI_ESP = loadOrCreateAntiEspConfig(dataDir);
+        CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "config.json", ScoringConfig.class, ScoringConfig::new, LOGGER);
+        PHYSICS_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "physics.json", PhysicsConfig.class, PhysicsConfig::new, LOGGER);
+        AUTO_BAN_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "autoban.json", AutoBanConfig.class, AutoBanConfig::new, LOGGER);
+        ANTI_ESP = FabricConfigLoader.loadOrCreate(dataDir, "antiesp.json", AntiEspState.class, AntiEspState::new, LOGGER);
 
         AUTO_BAN_ENGINE = new AutoBanEngine(
             AUTO_BAN_CONFIG,
@@ -135,6 +136,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STARTED.register(srv -> SERVER = srv);
         ServerLifecycleEvents.SERVER_STOPPING.register(srv -> {
+            ANTI_ESP_CONTROLLER.clear();
             if (ENGINE != null) ENGINE.close();
             SERVER = null;
         });
@@ -547,6 +549,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 speedMod, jumpMod,
                 pingMs, mspt,
                 levitation, slowFalling, inSpecialBlock || onBounceOrSticky, sp.hurtTime > 0,
+                usingItem, useEffects.speedMultiplier(), st.getPhysics().getPendingVelMag(),
                 stride
             );
             if (ready) {
@@ -559,89 +562,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
         // Distance-gated Anti-ESP via vanilla broadcastToPlayer + TrackedEntity.updatePlayer
         if (ANTI_ESP != null && ANTI_ESP.enabled && ++ANTI_ESP_TICK_COUNTER >= Math.max(1, ANTI_ESP.checkIntervalTicks)) {
             ANTI_ESP_TICK_COUNTER = 0;
-            updateAntiEsp(server);
-        }
-    }
-
-    private static int ESP_VIEWER_CURSOR = 0;
-    private static final java.util.Map<ServerLevel, java.util.Map<Long, java.util.List<ServerPlayer>>> ESP_GRIDS = new java.util.HashMap<>();
-
-    private static void updateAntiEsp(MinecraftServer server) {
-        var players = server.getPlayerList().getPlayers();
-        int n = players.size();
-        if (n < 2) return;
-
-        final double cellSize = 32.0;
-        double maxDist = ANTI_ESP.maxCheckDistance;
-        double maxSq = maxDist * maxDist;
-        double minSq = ANTI_ESP.minDistance * ANTI_ESP.minDistance;
-        int cellRadius = (int) Math.ceil(maxDist / cellSize);
-
-        // Reuse pooled spatial grid buckets (zero per-check map/list churn)
-        for (var worldMap : ESP_GRIDS.values()) {
-            for (var bucket : worldMap.values()) bucket.clear();
-        }
-        for (int i = 0; i < n; i++) {
-            ServerPlayer sp = players.get(i);
-            long key = AntiEspState.cellKey(sp.getX(), sp.getZ(), cellSize);
-            ESP_GRIDS.computeIfAbsent(sp.level(), k -> new java.util.HashMap<>())
-                .computeIfAbsent(key, k -> new java.util.ArrayList<>(4))
-                .add(sp);
-        }
-
-        int rayBudget = Math.max(8, ANTI_ESP.maxRaycastsPerUpdate);
-        int start = ESP_VIEWER_CURSOR % n;
-        for (int idx = 0; idx < n && rayBudget > 0; idx++) {
-            int vi = (start + idx) % n;
-            ServerPlayer viewer = players.get(vi);
-            GameType vgt = viewer.gameMode.getGameModeForPlayer();
-            boolean viewerExempt = (vgt == GameType.CREATIVE || vgt == GameType.SPECTATOR);
-            Vec3 vEye = viewer.getEyePosition();
-            ServerLevel vLevel = viewer.level();
-            var worldGrid = ESP_GRIDS.get(vLevel);
-            if (worldGrid == null) continue;
-
-            int vcx = (int) Math.floor(viewer.getX() / cellSize);
-            int vcz = (int) Math.floor(viewer.getZ() / cellSize);
-
-            boolean completedViewer = true;
-            for (int dx = -cellRadius; dx <= cellRadius && rayBudget > 0; dx++) {
-                for (int dz = -cellRadius; dz <= cellRadius && rayBudget > 0; dz++) {
-                    long ckey = (((long) (vcx + dx)) << 32) | ((vcz + dz) & 0xFFFFFFFFL);
-                    var bucket = worldGrid.get(ckey);
-                    if (bucket == null) continue;
-                    for (ServerPlayer target : bucket) {
-                        if (rayBudget <= 0) {
-                            completedViewer = false;
-                            break;
-                        }
-                        if (viewer == target) continue;
-                        double distSq = viewer.distanceToSqr(target);
-                        boolean occluded = false;
-                        if (!viewerExempt && distSq > minSq && distSq <= maxSq) {
-                            rayBudget--;
-                            Vec3 tEye = target.getEyePosition();
-                            Vec3 tFeet = new Vec3(target.getX(), target.getY() + 0.3, target.getZ());
-                            boolean eyeBlocked = vLevel.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, viewer)).getType() == HitResult.Type.BLOCK;
-                            boolean feetBlocked = eyeBlocked && vLevel.clip(new ClipContext(vEye, tFeet, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, viewer)).getType() == HitResult.Type.BLOCK;
-                            occluded = eyeBlocked && feetBlocked;
-                        }
-                        AntiEspState.Transition tr = ANTI_ESP.update(viewer.getUUID(), target.getUUID(), distSq, occluded);
-                        if (tr != AntiEspState.Transition.NO_CHANGE) {
-                            Object te = ((com.mlac.fabric.mixin.ChunkMapAccessor) vLevel.getChunkSource().chunkMap)
-                                .mlac$getEntityMap().get(target.getId());
-                            if (te instanceof TrackedEntityAccess access) {
-                                access.mlac$updatePlayer(viewer);
-                            }
-                        }
-                    }
-                }
-            }
-            if (completedViewer) {
-                ESP_VIEWER_CURSOR = (vi + 1) % n;
-            } else {
-                ESP_VIEWER_CURSOR = vi;
-            }
+            ANTI_ESP_CONTROLLER.update(server, ANTI_ESP);
         }
     }
 
@@ -868,68 +789,11 @@ public final class MlAntiCheatFabric implements ModInitializer {
         recordBanSignal(ev.playerId(), ev.playerName(), AutoBanEngine.SignalType.ML, detail, ev.pingMs(), ev.serverMspt());
     }
 
-    private static ScoringConfig loadOrCreateConfig(Path dataDir) {
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        Path file = dataDir.resolve("config.json");
-        try {
-            Files.createDirectories(dataDir);
-            if (Files.isRegularFile(file)) {
-                String raw = Files.readString(file, StandardCharsets.UTF_8);
-                ScoringConfig loaded = gson.fromJson(raw, ScoringConfig.class);
-                if (loaded != null) return loaded;
-            }
-            ScoringConfig def = new ScoringConfig();
-            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
-            return def;
-        } catch (IOException e) {
-            LOGGER.warn("Failed to read/write config.json, using defaults: {}", e.getMessage());
-            return new ScoringConfig();
-        }
-    }
-
-    private static PhysicsConfig loadOrCreatePhysicsConfig(Path dataDir) {
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        Path file = dataDir.resolve("physics.json");
-        try {
-            Files.createDirectories(dataDir);
-            if (Files.isRegularFile(file)) {
-                String raw = Files.readString(file, StandardCharsets.UTF_8);
-                PhysicsConfig loaded = gson.fromJson(raw, PhysicsConfig.class);
-                if (loaded != null) return loaded;
-            }
-            PhysicsConfig def = new PhysicsConfig();
-            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
-            return def;
-        } catch (IOException e) {
-            LOGGER.warn("Failed to read/write physics.json, using defaults: {}", e.getMessage());
-            return new PhysicsConfig();
-        }
-    }
-
-    private static AutoBanConfig loadOrCreateAutoBanConfig(Path dataDir) {
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        Path file = dataDir.resolve("autoban.json");
-        try {
-            Files.createDirectories(dataDir);
-            if (Files.isRegularFile(file)) {
-                String raw = Files.readString(file, StandardCharsets.UTF_8);
-                AutoBanConfig loaded = gson.fromJson(raw, AutoBanConfig.class);
-                if (loaded != null) return loaded;
-            }
-            AutoBanConfig def = new AutoBanConfig();
-            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
-            return def;
-        } catch (IOException e) {
-            LOGGER.warn("Failed to read/write autoban.json, using defaults: {}", e.getMessage());
-            return new AutoBanConfig();
-        }
-    }
-
     private static void reloadAllConfigs(Path dataDir) {
-        CONFIG = loadOrCreateConfig(dataDir);
-        PHYSICS_CONFIG = loadOrCreatePhysicsConfig(dataDir);
-        AUTO_BAN_CONFIG = loadOrCreateAutoBanConfig(dataDir);
-        AntiEspState reloadedEsp = loadOrCreateAntiEspConfig(dataDir);
+        CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "config.json", ScoringConfig.class, ScoringConfig::new, LOGGER);
+        PHYSICS_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "physics.json", PhysicsConfig.class, PhysicsConfig::new, LOGGER);
+        AUTO_BAN_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "autoban.json", AutoBanConfig.class, AutoBanConfig::new, LOGGER);
+        AntiEspState reloadedEsp = FabricConfigLoader.loadOrCreate(dataDir, "antiesp.json", AntiEspState.class, AntiEspState::new, LOGGER);
         if (ANTI_ESP != null) {
             ANTI_ESP.enabled = reloadedEsp.enabled;
             ANTI_ESP.minDistance = reloadedEsp.minDistance;
@@ -942,24 +806,5 @@ public final class MlAntiCheatFabric implements ModInitializer {
         }
         if (ENGINE != null) ENGINE.setConfig(CONFIG);
         if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.setConfig(AUTO_BAN_CONFIG);
-    }
-
-    private static AntiEspState loadOrCreateAntiEspConfig(Path dataDir) {
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        Path file = dataDir.resolve("antiesp.json");
-        try {
-            Files.createDirectories(dataDir);
-            if (Files.isRegularFile(file)) {
-                String raw = Files.readString(file, StandardCharsets.UTF_8);
-                AntiEspState loaded = gson.fromJson(raw, AntiEspState.class);
-                if (loaded != null) return loaded;
-            }
-            AntiEspState def = new AntiEspState();
-            Files.writeString(file, gson.toJson(def), StandardCharsets.UTF_8);
-            return def;
-        } catch (IOException e) {
-            LOGGER.warn("Failed to read/write antiesp.json, using defaults: {}", e.getMessage());
-            return new AntiEspState();
-        }
     }
 }

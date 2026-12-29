@@ -789,6 +789,11 @@ public final class PhysicsState {
         return pendingVel;
     }
 
+    public synchronized float getPendingVelMag() {
+        if (!pendingVel) return 0f;
+        return FeatureSchema.clamp((float) Math.hypot(velExpH, Math.max(0.0, velExpY)), 0f, 4.0f);
+    }
+
     public synchronized void markSkipNextExpectedVelocity(long nowMs) {
         this.skipVelRecordUntilMs = nowMs + 1_000L;
         this.pendingVel = false;

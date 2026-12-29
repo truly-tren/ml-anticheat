@@ -15,11 +15,11 @@ from pathlib import Path
 import numpy as np
 from common import (
     F_AACCEL, F_AJERK, F_ATK, F_ATK_INT, F_AVEL, F_BRK_CAD, F_BRK_DONE, F_BRK_RATIO,
-    F_CLIMB, F_DPITCH, F_DX, F_DY, F_DYAW, F_DZ, F_GCD_PITCH, F_GCD_YAW, F_GLIDE,
-    F_HSPEED, F_HURT, F_JUMP_MOD, F_LEVITATION, F_LIQUID, F_MFLAGS, F_MSPT,
+    F_CLIMB, F_DPITCH, F_DX, F_DY, F_DYAW, F_DZ, F_EXPECTED_VEL_MAG, F_GCD_PITCH, F_GCD_YAW, F_GLIDE,
+    F_HSPEED, F_HURT, F_IS_USING_ITEM, F_JUMP_MOD, F_LEVITATION, F_LIQUID, F_MFLAGS, F_MSPT,
     F_ONGROUND, F_PING, F_PKT_INT, F_PKTS_TICK, F_PLC_FLAG, F_PLC_SNAP, F_SLOT,
-    F_SLOW_FALL, F_SPECIAL_BLOCK, F_SPEED_MOD, F_TANG, F_TDIST, F_VACCEL, F_VEHICLE,
-    LEGACY_NUM_FEATURES, NUM_FEATURES, WINDOW_SIZE,
+    F_SLOW_FALL, F_SPECIAL_BLOCK, F_SPEED_MOD, F_TANG, F_TDIST, F_USE_SPEED_MULT, F_VACCEL, F_VEHICLE,
+    LEGACY_NUM_FEATURES, LEGACY_NUM_FEATURES_38, NUM_FEATURES, WINDOW_SIZE,
 )
 
 
@@ -126,6 +126,7 @@ def gen_legit_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     w[:, F_SPEED_MOD] = 1.0
     w[:, F_ATK_INT] = 40.0
     w[:, F_BRK_CAD] = 40.0
+    w[:, F_USE_SPEED_MULT] = 1.0
 
     sens_step = sample_sens_step(rng)
     heading = rng.uniform(-np.pi, np.pi)
@@ -707,6 +708,7 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
     w[:, F_SPEED_MOD] = 1.0
     w[:, F_ATK_INT] = 40.0
     w[:, F_BRK_CAD] = 40.0
+    w[:, F_USE_SPEED_MULT] = 1.0
     heading = rng.uniform(-np.pi, np.pi)
 
     if profile == "rotation_snap_aimbot":
@@ -955,11 +957,28 @@ def gen_cheat_window(profile: str, rng: np.random.Generator) -> np.ndarray:
         while hit_t < WINDOW_SIZE - 2:
             dur = int(rng.integers(6, 10))
             w[hit_t:min(WINDOW_SIZE, hit_t + dur), F_HURT] = 1.0
+            w[hit_t:min(WINDOW_SIZE, hit_t + dur), F_EXPECTED_VEL_MAG] = float(rng.uniform(0.42, 0.95))
             w[hit_t, F_ATK] = float(rng.choice([0.0, 1.0]))
             if w[hit_t, F_ATK] > 0.5:
                 w[hit_t, F_TDIST] = rng.uniform(1.9, 3.2)
                 w[hit_t, F_TANG] = rng.uniform(1.0, 9.0)
             hit_t += dur + int(rng.integers(5, 13))
+
+    elif profile == "noslow_sprint":
+        # NoSlow cheat: sustained sprint speed while actively using a slowing item (eat/block/bow)
+        w[:, F_SPEED_MOD] = 1.3
+        w[:, F_MFLAGS] = 1.0
+        apply_network(w, rng, 0.0, 260.0, jitter_scale=1.2)
+        human_rotation(w, rng, sample_sens_step(rng), 0.9)
+        sp = rng.uniform(0.24, 0.30)
+        for t in range(WINDOW_SIZE):
+            heading += rng.normal(0.0, 0.06)
+            w[t, F_DX] = np.cos(heading) * sp
+            w[t, F_DZ] = np.sin(heading) * sp
+        use_start = int(rng.integers(0, 16))
+        use_end = min(WINDOW_SIZE, use_start + int(rng.integers(24, 48)))
+        w[use_start:use_end, F_IS_USING_ITEM] = 1.0
+        w[use_start:use_end, F_USE_SPEED_MULT] = 0.2
 
     elif profile == "silent_killaura_multiaura":
         # Real-world silent-aim KillAura / MultiAura: hits targets far off-crosshair (up to 160 deg)
@@ -1088,10 +1107,14 @@ def load_live_jsonl(live_dir: Path | None) -> tuple[list[np.ndarray], list[float
                 arr = np.asarray(obj["window"], dtype=np.float32)
                 if arr.size == WINDOW_SIZE * NUM_FEATURES:
                     win = arr.reshape(WINDOW_SIZE, NUM_FEATURES)
+                elif arr.size == WINDOW_SIZE * LEGACY_NUM_FEATURES_38:
+                    win = np.zeros((WINDOW_SIZE, NUM_FEATURES), dtype=np.float32)
+                    win[:, :LEGACY_NUM_FEATURES_38] = arr.reshape(WINDOW_SIZE, LEGACY_NUM_FEATURES_38)
+                    win[:, F_USE_SPEED_MULT] = 1.0
                 elif arr.size == WINDOW_SIZE * LEGACY_NUM_FEATURES:
-                    # Zero-pad legacy 34-feature recordings for the 4 new context columns
                     win = np.zeros((WINDOW_SIZE, NUM_FEATURES), dtype=np.float32)
                     win[:, :LEGACY_NUM_FEATURES] = arr.reshape(WINDOW_SIZE, LEGACY_NUM_FEATURES)
+                    win[:, F_USE_SPEED_MULT] = 1.0
                 else:
                     continue
                 prof = str(obj.get("profile", prof_name))
@@ -1161,6 +1184,7 @@ def main() -> None:
         ("scaffold_snap_bridge", 0.06),
         ("blink_lag_abuse", 0.06),
         ("anti_knockback_velocity", 0.06),
+        ("noslow_sprint", 0.05),
     ]
 
     xs: list[np.ndarray] = []

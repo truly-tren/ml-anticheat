@@ -62,6 +62,7 @@ public final class RawTcpMcClient {
     private static final int SB_USE_ITEM_ON = 0x42;
     private static final int SB_USE_ITEM = 0x43;
 
+    private static final int CB_ADD_ENTITY = 0x01;
     private static final int CB_ADD_ENTITY_MOTION = 0x02;
     private static final int CB_CHUNK_BATCH_FINISHED = 0x0C;
     private static final int CB_PLAY_DISCONNECT = 0x21;
@@ -75,6 +76,7 @@ public final class RawTcpMcClient {
     private volatile boolean inPlay = false;
     private volatile boolean hasSpawnPos = false;
     private volatile int selfEntityId = -1;
+    private volatile int targetEntityId = 99999;
     private volatile int kbPacketsReceived = 0;
     private volatile double x = 0, y = 64, z = 0;
     private volatile float yaw = 0, pitch = 0;
@@ -93,12 +95,16 @@ public final class RawTcpMcClient {
         String scenario = args[3];
         int durationSec = Integer.parseInt(args[4]);
         int jitterMs = args.length >= 6 ? Integer.parseInt(args[5]) : 0;
+        String targetUser = args.length >= 7 ? args[6] : null;
 
-        new RawTcpMcClient().run(host, port, user, scenario, durationSec, jitterMs);
+        new RawTcpMcClient().run(host, port, user, scenario, durationSec, jitterMs, targetUser);
     }
 
-    private void run(String host, int port, String user, String scenario, int durationSec, int jitterMs) throws Exception {
+    private void run(String host, int port, String user, String scenario, int durationSec, int jitterMs, String targetUser) throws Exception {
         UUID offlineUuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + user).getBytes(StandardCharsets.UTF_8));
+        UUID targetUuid = targetUser != null
+            ? UUID.nameUUIDFromBytes(("OfflinePlayer:" + targetUser).getBytes(StandardCharsets.UTF_8))
+            : null;
         Random rng = new Random(user.hashCode() * 31L + scenario.hashCode());
 
         try (Socket sock = new Socket(host, port)) {
@@ -218,6 +224,17 @@ public final class RawTcpMcClient {
                         if (buf.length - pos[0] >= 4) {
                             selfEntityId = readInt(buf, pos);
                         }
+                    } else if (id == CB_ADD_ENTITY) {
+                        int eid = readVarInt(buf, pos);
+                        if (buf.length - pos[0] >= 16) {
+                            long msb = readLong(buf, pos);
+                            long lsb = readLong(buf, pos);
+                            UUID eu = new UUID(msb, lsb);
+                            if (targetUuid != null && targetUuid.equals(eu)) {
+                                targetEntityId = eid;
+                                System.out.println("[" + user + "] Locked real targetEntityId=" + eid + " (" + targetUser + ")");
+                            }
+                        }
                     } else if (id == CB_SET_ENTITY_MOTION || id == CB_ADD_ENTITY_MOTION) {
                         int eid = readVarInt(buf, pos);
                         if (eid == selfEntityId) {
@@ -276,6 +293,7 @@ public final class RawTcpMcClient {
             if (simThread != null) simThread.join(1000);
             System.out.println("[" + user + "] Finished scenario=" + scenario
                 + " moves=" + movePacketsSent + " tps=" + teleportsAccepted
+                + " kb=" + kbPacketsReceived + " targetEid=" + targetEntityId
                 + " disconnect=" + disconnectReason);
         }
     }
@@ -291,6 +309,7 @@ public final class RawTcpMcClient {
         double vy = 0.0;
         int airTick = -1;
         int strafeDir = 1;
+        int lastKbSeen = 0;
         while (running && System.currentTimeMillis() < deadline) {
             try {
                 long sleepMs = 50L;
@@ -684,6 +703,92 @@ public final class RawTcpMcClient {
                         sleepMs = 44L;
                         step = 0.28;
                         dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                    }
+                    case "legit_duel_kb" -> {
+                        // Stands in duel range, attacks real opponent entity, and responds cleanly to real KB packets
+                        dyaw = Math.round(rng.nextGaussian() * 3.5) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 1.8) * sens;
+                        if (kbPacketsReceived > lastKbSeen && airTick < 0) {
+                            lastKbSeen = kbPacketsReceived;
+                            airTick = 0;
+                            vy = 0.36;
+                            y += vy;
+                            step = 0.30;
+                            onGround = false;
+                        } else if (airTick >= 0) {
+                            step = Math.max(0.06, 0.30 * Math.pow(0.91, airTick));
+                            vy = (vy - 0.08) * 0.98;
+                            y += vy;
+                            airTick++;
+                            if (y <= baseY) {
+                                y = baseY; vy = 0.0; airTick = -1; onGround = true;
+                            } else {
+                                onGround = false;
+                            }
+                        } else {
+                            step = 0.0;
+                            onGround = true;
+                        }
+                        if (tick % 12 == 0) {
+                            sendAttack(out, lock, targetEntityId);
+                        }
+                    }
+                    case "cheat_velocity_real" -> {
+                        // Receives REAL server knockback packets from a sparring bot and refuses to move
+                        step = 0.0;
+                        onGround = true;
+                        dyaw = Math.round(rng.nextGaussian() * 2.0) * sens;
+                        if (tick % 14 == 0) {
+                            sendAttack(out, lock, targetEntityId);
+                        }
+                    }
+                    case "cheat_killaura_real" -> {
+                        // Attacks REAL targetEntityId with rhythmic cadence and off-GCD rotation drift
+                        step = 0.0;
+                        onGround = true;
+                        strafeDir = (tick / 10) % 2 == 0 ? 1 : -1;
+                        dyaw = strafeDir * 14.317f;
+                        dpitch = 2.473f * (float) Math.sin(tick * 0.45);
+                        if (tick % 9 == 0) {
+                            sendAttack(out, lock, targetEntityId);
+                        }
+                    }
+                    case "cheat_smooth_aim_real" -> {
+                        // Smooth sinusoidal off-GCD aimbot attacking REAL targetEntityId
+                        step = 0.0;
+                        onGround = true;
+                        dyaw = 7.23f * (float) Math.sin(tick / 3.0);
+                        dpitch = 2.11f * (float) Math.cos(tick / 4.0);
+                        if (tick % 10 == 0) {
+                            sendAttack(out, lock, targetEntityId);
+                        }
+                    }
+                    case "legit_real_eat" -> {
+                        // Holds real food given by server, eats slowly (0.07 b/t)
+                        heading += rng.nextGaussian() * 0.04;
+                        step = 0.06 + rng.nextDouble() * 0.025;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 1.5) * sens;
+                        if (tick % 32 == 0) {
+                            sendUseItem(out, lock, 0, yaw, pitch);
+                        }
+                    }
+                    case "cheat_real_noslow" -> {
+                        // Holds real food given by server, sprints full speed (0.28 b/t) while eating!
+                        heading += rng.nextGaussian() * 0.04;
+                        step = 0.28 + rng.nextDouble() * 0.02;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        if (tick % 32 == 0) {
+                            sendUseItem(out, lock, 0, yaw, pitch);
+                        }
+                    }
+                    case "sparring_dummy" -> {
+                        // Stands in place and hits its paired target every 16 ticks to deliver real KB
+                        step = 0.0;
+                        onGround = true;
+                        if (tick % 16 == 0) {
+                            sendAttack(out, lock, targetEntityId);
+                        }
                     }
                 }
 

@@ -206,8 +206,9 @@ class CoreUnitTest {
         }
 
         float[] win = st.copyWindow();
-        assertEquals(64 * 38, win.length);
-        assertEquals(38, FeatureSchema.NAMES.length);
+        assertEquals(64 * FeatureSchema.NUM_FEATURES, win.length);
+        assertEquals(FeatureSchema.NUM_FEATURES, FeatureSchema.NAMES.length);
+        assertEquals(41, FeatureSchema.NUM_FEATURES);
         int last = 63 * FeatureSchema.NUM_FEATURES;
         int prev = 62 * FeatureSchema.NUM_FEATURES;
         assertEquals(1.0f, win[last + FeatureSchema.F_HAS_LEVITATION], 1e-5f);
@@ -216,6 +217,9 @@ class CoreUnitTest {
         assertEquals(1.0f, win[last + FeatureSchema.F_HURT_ACTIVE], 1e-5f);
         assertEquals(1.0f, win[prev + FeatureSchema.F_HAS_SLOW_FALLING], 1e-5f);
         assertEquals(0.0f, win[prev + FeatureSchema.F_HURT_ACTIVE], 1e-5f);
+        assertEquals(0.0f, win[last + FeatureSchema.F_IS_USING_ITEM], 1e-5f);
+        assertEquals(1.0f, win[last + FeatureSchema.F_USE_SPEED_MULT], 1e-5f);
+        assertEquals(0.0f, win[last + FeatureSchema.F_EXPECTED_VEL_MAG], 1e-5f);
     }
 
     @Test

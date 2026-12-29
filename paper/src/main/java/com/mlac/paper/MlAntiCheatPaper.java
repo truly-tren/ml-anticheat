@@ -113,6 +113,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private AutoBanConfig autoBanConfig;
     private AutoBanEngine autoBanEngine;
     private AntiEspState antiEsp;
+    private PaperAntiEspController antiEspController;
     private org.apache.logging.log4j.core.Filter standingOnAirLogFilter;
     private int antiEspTickCounter = 0;
     private int evidenceEvictCounter = 0;
@@ -123,10 +124,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     public void onEnable() {
         saveDefaultConfig();
         installStandingOnAirLogFilter();
-        this.scoringConfig = loadConfig();
-        this.physicsConfig = loadPhysicsConfig();
-        this.autoBanConfig = loadAutoBanConfig();
-        this.antiEsp = loadAntiEspConfig();
+        this.scoringConfig = PaperConfigLoader.loadScoring(getConfig());
+        this.physicsConfig = PaperConfigLoader.loadPhysics(getConfig());
+        this.autoBanConfig = PaperConfigLoader.loadAutoBan(getConfig());
+        this.antiEsp = PaperConfigLoader.loadAntiEsp(getConfig());
+        this.antiEspController = new PaperAntiEspController(this);
 
         this.autoBanEngine = new AutoBanEngine(
             autoBanConfig,
@@ -371,15 +373,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             } catch (Throwable ignored) {}
         }
         // Reveal all Anti-ESP hidden players cleanly on disable
-        if (antiEsp != null) {
-            for (Player viewer : Bukkit.getOnlinePlayers()) {
-                for (Player target : Bukkit.getOnlinePlayers()) {
-                    if (!viewer.equals(target) && antiEsp.isHidden(viewer.getUniqueId(), target.getUniqueId())) {
-                        viewer.showEntity(this, target);
-                    }
-                }
-            }
-            antiEsp.clear();
+        if (antiEspController != null) {
+            antiEspController.revealAllAndClear(antiEsp);
         }
         if (engine != null) {
             engine.close();
@@ -876,6 +871,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 speedMod, jumpMod,
                 pingMs, mspt,
                 levitation, slowFalling, inSpecialBlock || onBounceOrSticky, sp.hurtTime > 0,
+                usingItem, useEffects.speedMultiplier(), st.getPhysics().getPendingVelMag(),
                 stride
             );
             if (ready) {
@@ -888,92 +884,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         // Distance-gated Anti-ESP (hides distant players behind solid walls; Tab List stays intact)
         if (antiEsp.enabled && ++antiEspTickCounter >= Math.max(1, antiEsp.checkIntervalTicks)) {
             antiEspTickCounter = 0;
-            updateAntiEsp();
-        }
-    }
-
-    private int espViewerCursor = 0;
-    private final java.util.Map<ServerLevel, java.util.Map<Long, java.util.List<Player>>> espGrids = new java.util.HashMap<>();
-    private final java.util.List<Player> espOnlineScratch = new java.util.ArrayList<>();
-
-    private void updateAntiEsp() {
-        espOnlineScratch.clear();
-        espOnlineScratch.addAll(Bukkit.getOnlinePlayers());
-        int n = espOnlineScratch.size();
-        if (n < 2) return;
-
-        final double cellSize = 32.0;
-        double maxDist = antiEsp.maxCheckDistance;
-        double maxSq = maxDist * maxDist;
-        double minSq = antiEsp.minDistance * antiEsp.minDistance;
-        int cellRadius = (int) Math.ceil(maxDist / cellSize);
-
-        // Reuse pooled spatial grid buckets (zero per-check map/list churn)
-        for (var worldMap : espGrids.values()) {
-            for (var bucket : worldMap.values()) bucket.clear();
-        }
-        for (int i = 0; i < n; i++) {
-            Player p = espOnlineScratch.get(i);
-            ServerPlayer sp = ((CraftPlayer) p).getHandle();
-            long key = AntiEspState.cellKey(sp.getX(), sp.getZ(), cellSize);
-            espGrids.computeIfAbsent(sp.level(), k -> new java.util.HashMap<>())
-                .computeIfAbsent(key, k -> new java.util.ArrayList<>(4))
-                .add(p);
-        }
-
-        int rayBudget = Math.max(8, antiEsp.maxRaycastsPerUpdate);
-        int start = espViewerCursor % n;
-        for (int idx = 0; idx < n && rayBudget > 0; idx++) {
-            int vi = (start + idx) % n;
-            Player viewer = espOnlineScratch.get(vi);
-            ServerPlayer vsp = ((CraftPlayer) viewer).getHandle();
-            GameType vgt = vsp.gameMode.getGameModeForPlayer();
-            boolean viewerExempt = (vgt == GameType.CREATIVE || vgt == GameType.SPECTATOR);
-            Vec3 vEye = vsp.getEyePosition();
-            ServerLevel vLevel = vsp.level();
-            var worldGrid = espGrids.get(vLevel);
-            if (worldGrid == null) continue;
-
-            int vcx = (int) Math.floor(vsp.getX() / cellSize);
-            int vcz = (int) Math.floor(vsp.getZ() / cellSize);
-
-            boolean completedViewer = true;
-            for (int dx = -cellRadius; dx <= cellRadius && rayBudget > 0; dx++) {
-                for (int dz = -cellRadius; dz <= cellRadius && rayBudget > 0; dz++) {
-                    long ckey = (((long) (vcx + dx)) << 32) | ((vcz + dz) & 0xFFFFFFFFL);
-                    var bucket = worldGrid.get(ckey);
-                    if (bucket == null) continue;
-                    for (Player target : bucket) {
-                        if (rayBudget <= 0) {
-                            completedViewer = false;
-                            break;
-                        }
-                        if (viewer.equals(target)) continue;
-                        ServerPlayer tsp = ((CraftPlayer) target).getHandle();
-                        double distSq = vsp.distanceToSqr(tsp);
-                        boolean occluded = false;
-                        if (!viewerExempt && distSq > minSq && distSq <= maxSq) {
-                            rayBudget--;
-                            Vec3 tEye = tsp.getEyePosition();
-                            Vec3 tFeet = new Vec3(tsp.getX(), tsp.getY() + 0.3, tsp.getZ());
-                            boolean eyeBlocked = vLevel.clip(new ClipContext(vEye, tEye, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, vsp)).getType() == HitResult.Type.BLOCK;
-                            boolean feetBlocked = eyeBlocked && vLevel.clip(new ClipContext(vEye, tFeet, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, vsp)).getType() == HitResult.Type.BLOCK;
-                            occluded = eyeBlocked && feetBlocked;
-                        }
-                        AntiEspState.Transition tr = antiEsp.update(viewer.getUniqueId(), target.getUniqueId(), distSq, occluded);
-                        if (tr == AntiEspState.Transition.HIDE) {
-                            viewer.hideEntity(this, target);
-                        } else if (tr == AntiEspState.Transition.SHOW) {
-                            viewer.showEntity(this, target);
-                        }
-                    }
-                }
-            }
-            if (completedViewer) {
-                espViewerCursor = (vi + 1) % n;
-            } else {
-                espViewerCursor = vi;
-            }
+            antiEspController.update(antiEsp);
         }
     }
 
@@ -1398,101 +1309,6 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         });
     }
 
-    private ScoringConfig loadConfig() {
-        ScoringConfig cfg = new ScoringConfig();
-        cfg.inferenceStride = getConfig().getInt("inference-stride", cfg.inferenceStride);
-        cfg.inferenceThreads = getConfig().getInt("inference-threads", cfg.inferenceThreads);
-        cfg.queueCapacity = getConfig().getInt("queue-capacity", cfg.queueCapacity);
-        cfg.batchMaxSize = getConfig().getInt("batch-max-size", cfg.batchMaxSize);
-        cfg.batchWaitMs = getConfig().getInt("batch-wait-ms", cfg.batchWaitMs);
-        cfg.alertWindowProb = (float) getConfig().getDouble("thresholds.alert-window-prob", cfg.alertWindowProb);
-        cfg.alertAggScore = (float) getConfig().getDouble("thresholds.alert-agg-score", cfg.alertAggScore);
-        cfg.alertBufferThreshold = (float) getConfig().getDouble("thresholds.alert-buffer", cfg.alertBufferThreshold);
-        cfg.punishBufferThreshold = (float) getConfig().getDouble("thresholds.punish-buffer", cfg.punishBufferThreshold);
-        cfg.punishmentAction = getConfig().getString("thresholds.punishment-action", cfg.punishmentAction);
-        cfg.maxMsptGrace = (float) getConfig().getDouble("safety.max-mspt-grace", cfg.maxMsptGrace);
-        cfg.highPingMs = (float) getConfig().getDouble("safety.high-ping-ms", cfg.highPingMs);
-        cfg.highPingScoreScale = (float) getConfig().getDouble("safety.high-ping-score-scale", cfg.highPingScoreScale);
-        cfg.alertCooldownMs = getConfig().getLong("safety.alert-cooldown-ms", cfg.alertCooldownMs);
-        cfg.recentWindowCount = getConfig().getInt("scoring.recent-window-count", cfg.recentWindowCount);
-        cfg.cheatGrowThreshold = (float) getConfig().getDouble("scoring.cheat-grow-threshold", cfg.cheatGrowThreshold);
-        cfg.legitDecayThreshold = (float) getConfig().getDouble("scoring.legit-decay-threshold", cfg.legitDecayThreshold);
-        cfg.bufferGrowScale = (float) getConfig().getDouble("scoring.buffer-grow-scale", cfg.bufferGrowScale);
-        cfg.bufferDecayStep = (float) getConfig().getDouble("scoring.buffer-decay-step", cfg.bufferDecayStep);
-        return cfg;
-    }
-
-    private PhysicsConfig loadPhysicsConfig() {
-        PhysicsConfig pc = new PhysicsConfig();
-        pc.enabled = getConfig().getBoolean("physics.enabled", pc.enabled);
-        pc.nofallEnabled = getConfig().getBoolean("physics.nofall-enabled", pc.nofallEnabled);
-        pc.nofallEnforceDamage = getConfig().getBoolean("physics.nofall-enforce-damage", pc.nofallEnforceDamage);
-        pc.flyEnabled = getConfig().getBoolean("physics.fly-enabled", pc.flyEnabled);
-        pc.enableSetback = getConfig().getBoolean("physics.enable-setback", pc.enableSetback);
-        pc.cancelViolations = getConfig().getBoolean("physics.cancel-violations", pc.cancelViolations);
-        pc.flyHoverMinAirTicks = getConfig().getInt("physics.fly-hover-min-air-ticks", pc.flyHoverMinAirTicks);
-        pc.flyHoverStreak = getConfig().getInt("physics.fly-hover-streak", pc.flyHoverStreak);
-        pc.flyAscendStreak = getConfig().getInt("physics.fly-ascend-streak", pc.flyAscendStreak);
-        pc.speedEnabled = getConfig().getBoolean("physics.speed-enabled", pc.speedEnabled);
-        pc.speedStreak = getConfig().getInt("physics.speed-streak", pc.speedStreak);
-        pc.timerEnabled = getConfig().getBoolean("physics.timer-enabled", pc.timerEnabled);
-        pc.maxMovePacketsPerSec = (float) getConfig().getDouble("physics.max-move-packets-per-sec", pc.maxMovePacketsPerSec);
-        pc.reachEnabled = getConfig().getBoolean("physics.reach-enabled", pc.reachEnabled);
-        pc.maxReach = (float) getConfig().getDouble("physics.max-reach", pc.maxReach);
-        pc.maxReachHighPing = (float) getConfig().getDouble("physics.max-reach-high-ping", pc.maxReachHighPing);
-        pc.hitboxEnabled = getConfig().getBoolean("physics.hitbox-enabled", pc.hitboxEnabled);
-        pc.hitboxMaxMiss = (float) getConfig().getDouble("physics.hitbox-max-miss", pc.hitboxMaxMiss);
-        pc.hitboxStreak = getConfig().getInt("physics.hitbox-streak", pc.hitboxStreak);
-        pc.noSlowEnabled = getConfig().getBoolean("physics.noslow-enabled", pc.noSlowEnabled);
-        pc.noSlowMinUseTicks = getConfig().getInt("physics.noslow-min-use-ticks", pc.noSlowMinUseTicks);
-        pc.noSlowStreak = getConfig().getInt("physics.noslow-streak", pc.noSlowStreak);
-        pc.velocityEnabled = getConfig().getBoolean("physics.velocity-enabled", pc.velocityEnabled);
-        pc.velocityMinExpectedH = getConfig().getDouble("physics.velocity-min-expected-h", pc.velocityMinExpectedH);
-        pc.velocityMinExpectedY = getConfig().getDouble("physics.velocity-min-expected-y", pc.velocityMinExpectedY);
-        pc.velocityMaxRatio = getConfig().getDouble("physics.velocity-max-ratio", pc.velocityMaxRatio);
-        pc.velocityStreak = getConfig().getInt("physics.velocity-streak", pc.velocityStreak);
-        pc.fastBreakEnabled = getConfig().getBoolean("physics.fastbreak-enabled", pc.fastBreakEnabled);
-        pc.minBreakRatio = (float) getConfig().getDouble("physics.min-break-ratio", pc.minBreakRatio);
-        pc.minExpectedBreakTicks = (float) getConfig().getDouble("physics.min-expected-break-ticks", pc.minExpectedBreakTicks);
-        pc.fastBreakStreak = getConfig().getInt("physics.fastbreak-streak", pc.fastBreakStreak);
-        pc.alertCooldownMs = getConfig().getLong("physics.alert-cooldown-ms", pc.alertCooldownMs);
-        pc.maxMsptGrace = (float) getConfig().getDouble("physics.max-mspt-grace", pc.maxMsptGrace);
-        return pc;
-    }
-
-    private AutoBanConfig loadAutoBanConfig() {
-        AutoBanConfig ab = new AutoBanConfig();
-        ab.enabled = getConfig().getBoolean("auto-ban.enabled", ab.enabled);
-        ab.mode = getConfig().getString("auto-ban.mode", ab.mode);
-        ab.maxMspt = (float) getConfig().getDouble("auto-ban.max-mspt", ab.maxMspt);
-        ab.postLagCooldownMs = getConfig().getLong("auto-ban.post-lag-cooldown-ms", ab.postLagCooldownMs);
-        ab.maxPingMs = (float) getConfig().getDouble("auto-ban.max-ping-ms", ab.maxPingMs);
-        ab.hardMaxPingMs = (float) getConfig().getDouble("auto-ban.hard-max-ping-ms", ab.hardMaxPingMs);
-        ab.highPingCooldownMultiplier = (float) getConfig().getDouble("auto-ban.high-ping-cooldown-multiplier", ab.highPingCooldownMultiplier);
-        ab.highPingHoneypotCooldownMs = getConfig().getLong("auto-ban.high-ping-honeypot-cooldown-ms", ab.highPingHoneypotCooldownMs);
-        ab.circuitBreakerEnabled = getConfig().getBoolean("auto-ban.circuit-breaker-enabled", ab.circuitBreakerEnabled);
-        ab.circuitBreakerWindowMs = getConfig().getLong("auto-ban.circuit-breaker-window-ms", ab.circuitBreakerWindowMs);
-        ab.circuitBreakerMinPlayers = getConfig().getInt("auto-ban.circuit-breaker-min-players", ab.circuitBreakerMinPlayers);
-        ab.circuitBreakerMaxPlayerFraction = getConfig().getDouble("auto-ban.circuit-breaker-max-player-fraction", ab.circuitBreakerMaxPlayerFraction);
-        ab.circuitBreakerFreezeMs = getConfig().getLong("auto-ban.circuit-breaker-freeze-ms", ab.circuitBreakerFreezeMs);
-        ab.honeypotEspAttacksRequired = getConfig().getInt("auto-ban.honeypot-esp-attacks-required", ab.honeypotEspAttacksRequired);
-        ab.honeypotOreHitsRequired = getConfig().getInt("auto-ban.honeypot-ore-hits-required", ab.honeypotOreHitsRequired);
-        ab.physicsSignalCooldownMs = getConfig().getLong("auto-ban.physics-signal-cooldown-ms", ab.physicsSignalCooldownMs);
-        ab.physicsPointsPerEvent = getConfig().getInt("auto-ban.physics-points-per-event", ab.physicsPointsPerEvent);
-        ab.consensusScoreRequired = getConfig().getInt("auto-ban.consensus-score-required", ab.consensusScoreRequired);
-        ab.mlPointsPerEvent = getConfig().getInt("auto-ban.ml-points-per-event", ab.mlPointsPerEvent);
-        ab.mlMaxPoints = getConfig().getInt("auto-ban.ml-max-points", ab.mlMaxPoints);
-        ab.mlSignalCooldownMs = getConfig().getLong("auto-ban.ml-signal-cooldown-ms", ab.mlSignalCooldownMs);
-        ab.specialistPointsPerEvent = getConfig().getInt("auto-ban.specialist-points-per-event", ab.specialistPointsPerEvent);
-        ab.specialistMaxPointsPerSource = getConfig().getInt("auto-ban.specialist-max-points-per-source", ab.specialistMaxPointsPerSource);
-        ab.specialistCooldownMs = getConfig().getLong("auto-ban.specialist-cooldown-ms", ab.specialistCooldownMs);
-        ab.evidenceDecayMs = getConfig().getLong("auto-ban.evidence-decay-ms", ab.evidenceDecayMs);
-        ab.waveMinDelayMs = getConfig().getLong("auto-ban.wave-min-delay-ms", ab.waveMinDelayMs);
-        ab.waveMaxDelayMs = getConfig().getLong("auto-ban.wave-max-delay-ms", ab.waveMaxDelayMs);
-        ab.banMessage = getConfig().getString("auto-ban.ban-message", ab.banMessage);
-        return ab;
-    }
-
     private void installStandingOnAirLogFilter() {
         if (this.standingOnAirLogFilter != null) return;
         try {
@@ -1532,10 +1348,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
 
     private void reloadAllConfigs() {
         reloadConfig();
-        this.scoringConfig = loadConfig();
-        this.physicsConfig = loadPhysicsConfig();
-        this.autoBanConfig = loadAutoBanConfig();
-        AntiEspState reloadedEsp = loadAntiEspConfig();
+        this.scoringConfig = PaperConfigLoader.loadScoring(getConfig());
+        this.physicsConfig = PaperConfigLoader.loadPhysics(getConfig());
+        this.autoBanConfig = PaperConfigLoader.loadAutoBan(getConfig());
+        AntiEspState reloadedEsp = PaperConfigLoader.loadAntiEsp(getConfig());
         if (this.antiEsp != null) {
             this.antiEsp.enabled = reloadedEsp.enabled;
             this.antiEsp.minDistance = reloadedEsp.minDistance;
@@ -1548,16 +1364,5 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         }
         if (this.engine != null) this.engine.setConfig(this.scoringConfig);
         if (this.autoBanEngine != null) this.autoBanEngine.setConfig(this.autoBanConfig);
-    }
-
-    private AntiEspState loadAntiEspConfig() {
-        AntiEspState es = new AntiEspState();
-        es.enabled = getConfig().getBoolean("anti-esp.enabled", es.enabled);
-        es.minDistance = getConfig().getDouble("anti-esp.min-distance", es.minDistance);
-        es.maxCheckDistance = getConfig().getDouble("anti-esp.max-check-distance", es.maxCheckDistance);
-        es.checkIntervalTicks = getConfig().getInt("anti-esp.check-interval-ticks", es.checkIntervalTicks);
-        es.hideConfirmStreak = getConfig().getInt("anti-esp.hide-confirm-streak", es.hideConfirmStreak);
-        es.maxRaycastsPerUpdate = getConfig().getInt("anti-esp.max-raycasts-per-update", es.maxRaycastsPerUpdate);
-        return es;
     }
 }

@@ -2,11 +2,11 @@ package com.mlac.core;
 
 /**
  * Shared feature schema identical across core, paper, fabric, and trainer.
- * Tensor shape fed to the model: [batch, WINDOW_SIZE (64), NUM_FEATURES (38)].
+ * Tensor shape fed to the model: [batch, WINDOW_SIZE (64), NUM_FEATURES (41)].
  */
 public final class FeatureSchema {
     public static final int WINDOW_SIZE = 64;
-    public static final int NUM_FEATURES = 38;
+    public static final int NUM_FEATURES = 41;
     public static final int WINDOW_FLOATS = WINDOW_SIZE * NUM_FEATURES;
     public static final int DEFAULT_STRIDE = 16;
 
@@ -56,6 +56,11 @@ public final class FeatureSchema {
     public static final int F_IN_SPECIAL_BLOCK = 36;
     public static final int F_HURT_ACTIVE = 37;
 
+    // Item-use & expected knockback context (38..40) for NoSlow & Anti-KB visibility
+    public static final int F_IS_USING_ITEM = 38;
+    public static final int F_USE_SPEED_MULT = 39;
+    public static final int F_EXPECTED_VEL_MAG = 40;
+
     public static final String[] NAMES = {
         "deltaX", "deltaY", "deltaZ", "horizSpeed", "vertAccel",
         "onGround", "inLiquid", "onClimbable", "isGliding", "isVehicle",
@@ -66,7 +71,8 @@ public final class FeatureSchema {
         "breakDurationRatio", "breakCompleted", "breakCadenceTicks",
         "placeAngleSnap", "placeFlag", "slotSwitchCount",
         "pingMs", "serverMspt", "packetIntervalMs", "packetsPerTick",
-        "hasLevitation", "hasSlowFalling", "inSpecialBlock", "hurtActive"
+        "hasLevitation", "hasSlowFalling", "inSpecialBlock", "hurtActive",
+        "isUsingItem", "useSpeedMult", "expectedVelMag"
     };
 
     private FeatureSchema() {}

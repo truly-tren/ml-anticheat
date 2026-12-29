@@ -1,0 +1,37 @@
+package com.mlac.fabric;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.function.Supplier;
+import org.slf4j.Logger;
+
+/**
+ * Loads and creates JSON config files under config/mlac/ for Fabric.
+ */
+final class FabricConfigLoader {
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    private FabricConfigLoader() {}
+
+    static <T> T loadOrCreate(Path dataDir, String fileName, Class<T> type, Supplier<T> defaultSupplier, Logger logger) {
+        Path file = dataDir.resolve(fileName);
+        try {
+            Files.createDirectories(dataDir);
+            if (Files.isRegularFile(file)) {
+                String raw = Files.readString(file, StandardCharsets.UTF_8);
+                T loaded = GSON.fromJson(raw, type);
+                if (loaded != null) return loaded;
+            }
+            T def = defaultSupplier.get();
+            Files.writeString(file, GSON.toJson(def), StandardCharsets.UTF_8);
+            return def;
+        } catch (IOException e) {
+            logger.warn("Failed to read/write {}, using defaults: {}", fileName, e.getMessage());
+            return defaultSupplier.get();
+        }
+    }
+}

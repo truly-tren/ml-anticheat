@@ -8,15 +8,15 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 
 | Module | Description |
 | --- | --- |
-| `core/` | Shared 64-tick × 38-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), hardened Ping/Pong latency tracker (`RttTracker`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
-| `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS, a Netty `ChannelInitializeListenerHolder` packet tap, `ChunkBaitInjector` (packet-level chunk section injection), and authoritative explosion clearing (`EntityExplodeEvent` / `BlockExplodeEvent`). Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
-| `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`), `ChunkBaitInjector` (`ServerCommonPacketListenerImplMixin`), `ServerExplosionMixin`, and jar-in-jar bundled `core` + ONNX Runtime. |
-| `trainer/` | PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), synthetic ping/jitter stress evaluator (`eval_jitter.py`), prebuilt dataset (`dataset.npz`), live + test-harness telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`). |
+| `core/` | Shared 64-tick × 41-feature schema (`FeatureSchema`), async bounded worker pool (`AsyncAntiCheatEngine`), multi-window scorer + decaying suspicion buffer (`WindowScorer`, `ScoringConfig`), ONNX Runtime & pure-Java inference engines (`ModelLoader`), hardened Ping/Pong latency tracker (`RttTracker`), deterministic `PhysicsState`, `AutoBanEngine`, `BaritoneDetector`, `AttributeSwapDetector`, `MiningBehaviorTracker`, `HoneypotOreTrap`, `HoneypotEspTrap`, `AntiEspState`, and embedded model artifacts (`model.onnx`, `model_weights.json`). |
+| `paper/` | PaperMC 26.4.1 plugin (`MlAntiCheatPaper`) using Mojang-mapped NMS, a Netty `ChannelInitializeListenerHolder` packet tap (reading immutable per-tick `NettySnapshot` records), `PaperConfigLoader`, `PaperAntiEspController`, `ChunkBaitInjector` (packet-level chunk section injection), and authoritative explosion clearing (`EntityExplodeEvent` / `BlockExplodeEvent`). Includes `paper-world-defaults-antixray.yml` template for Paper engine-mode 2 anti-xray. |
+| `fabric/` | Fabric 26.4.1 server-side mod (`MlAntiCheatFabric`) using Fabric Mixins (`mlac.mixins.json`), `FabricConfigLoader`, `FabricAntiEspController`, `ChunkBaitInjector` (`ServerCommonPacketListenerImplMixin`), `ServerExplosionMixin`, and jar-in-jar bundled `core` + ONNX Runtime. |
+| `trainer/` | Shared split/schema module (`common.py`), PyTorch training pipeline (`train.py`), hybrid synthetic + live dataset generator (`generate_dataset.py`), synthetic ping/jitter stress evaluator (`eval_jitter.py`), prebuilt dataset (`dataset.npz`), live + bot-harness telemetry recordings (`live_recordings/`), and a raw-TCP Minecraft 26.4.1 client harness (`RawTcpMcClient.java`) supporting paired bot-vs-bot combat and real item-use testing. |
 
 ## Features
 
 - **Async ML Behavioral Detection (`BehaviorConvGRU`):**
-  - 64-tick sliding windows with 38 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, packet cadence, Levitation/Slow Falling effects, special blocks (slime/honey/cobweb/powder snow/scaffolding), and hurt/knockback state.
+  - 64-tick sliding windows with 41 features covering movement kinematics, rotation velocity/acceleration/jerk, mouse GCD error, combat reach/angles, block break timing, placement snaps, slot switches, ping, server MSPT, packet cadence, Levitation/Slow Falling effects, special blocks (slime/honey/cobweb/powder snow/scaffolding), hurt/knockback state, item-use state/speed multiplier (`UseEffects`), and pending expected knockback magnitude (`expectedVelMag`).
   - Bounded off-thread queue using **staggered join evaluation phases** (`floorMod(uuid, stride)`) and **per-player latest-window coalescing** (each player occupies at most one pending immutable snapshot slot, replacing stale snapshots in place with fair FIFO turn, separate `MLAC-Recorder` executor so `/mlac record` never drops samples, and clean disconnect cancellation). Missing/coalesced/dropped inference never updates `WindowScorer`.
   - Alert-only option (`NONE`), legacy `KICK`, or default `AUTOBAN` (routes ML signals into the multi-signal `AutoBanEngine`), with MSPT lag grace and high-ping score scaling.
   - Transparent fallback from ONNX Runtime (`model.onnx`) to pure-Java inference (`model_weights.json`), plus **dynamic batching** (`onnxruntime-batched`, configurable via `batch-max-size` and `batch-wait-ms`) that packs queued player windows into a single `[B, 64, 38]` ONNX tensor call (auto-detecting dynamic vs static `[1, 64, 38]` models and falling back per-window on batch errors).
@@ -57,7 +57,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 From the repository root:
 
 ```bash
-# Run core unit tests (61 tests, including ONNX vs PureJava & batch parity, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
+# Run core unit tests (70 tests, including ONNX vs PureJava & batch parity, hardening regressions, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
 ./gradlew :core:test
 
 # Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.8.jar
@@ -110,18 +110,18 @@ python train.py --data dataset.npz \
 python eval_jitter.py --data dataset.npz --onnx ../core/src/main/resources/mlac/model.onnx
 ```
 
-`trainer/dataset.npz` (`19,160` windows, shape `[19160, 64, 38]`, `float32`: `12,331` legit / `6,829` cheat / `4,360` live) is included in the repository alongside:
-- `trainer/live_recordings/legit.jsonl` (`3,531` windows: `96` test-harness bot rows + `1,774` `trulyn` windows across Wind Burst, Spear Lunge, Mace Elytra PvP, Elytra glide, and v2 legit gameplay + `1,661` `MakarsBeast` ~190ms high-ping legit PvP windows).
-- `trainer/live_recordings/cheat.jsonl` (`829` windows: `96` test-harness bot rows + `326` `live_cheat_elytra_fly`, `185` `live_cheat_killaura` including standing KillAura+Velocity, `131` `live_cheat_boat_fly`, and `91` `live_cheat_velocity`).
+`trainer/dataset.npz` (`23,251` windows, shape `[23251, 64, 41]`, `float32`: `14,319` legit / `8,932` cheat / `8,151` live+bot) is included in the repository alongside:
+- `trainer/live_recordings/legit.jsonl` (`5,519` windows: `96` original harness bot rows + `1,774` `trulyn` windows + `1,661` `MakarsBeast` ~190ms high-ping legit PvP windows + `1,599` expanded survival/PvP/sensitivity bot windows + `389` paired real-entity duel & real-eating windows).
+- `trainer/live_recordings/cheat.jsonl` (`2,632` windows: `96` original harness bot rows + `326` `live_cheat_elytra_fly`, `185` `live_cheat_killaura`, `131` `live_cheat_boat_fly`, `91` `live_cheat_velocity` + `1,062` subtle/adversarial bot windows + `741` paired real-entity KillAura/SmoothAim/Velocity & real-NoSlow windows).
 
-Legacy 34-feature live windows are zero-padded to 38 features automatically by `generate_dataset.py`.
+Legacy 34- and 38-feature live windows are padded to 41 features automatically by `generate_dataset.py` (with `useSpeedMult=1.0` default for older rows).
 
-`train.py` uses a blocked temporal split with a 7-window purge gap (`0` shared 16-tick chunks across train/val/test) plus ping/MSPT decorrelation on augmented live training copies to prevent localhost latency shortcuts. On the current `v1.9.8` model (`thr=0.85`):
-- **Overall held-out (`n=3,686`):** `ROC-AUC = 0.997283`, `P = 99.57%`, `R = 97.90%`, `FPR = 0.200% (5/2,497)` (`0.160%` at `thr=0.90`).
-- **Synthetic held-out (`n=2,794`):** `ROC-AUC = 0.999999`, `P = 99.81%`, `R = 100.00%`, `FPR = 0.115% (2/1,737)`.
-- **Live-only held-out (`n=892`):** `ROC-AUC = 0.965500`, `P = 97.27%`, `R = 81.06%`, `FPR = 0.395% (3/760)` (`0.000% (0/760)` under `high_jitter` and `extreme_spike`).
-- **Intense synthetic stress suite (`n=2,800` legit + `2,400` cheat across `0–200%` sens, controller/cinematic aim, intense PvP, spear charge, and high ping):** `ROC-AUC = 0.99565`, `P = 100.00%`, `R = 93.54%`, `FPR = 0.000% (0/2,800)`.
-- **Parity:** PyTorch vs ONNX Runtime max abs diff `9.65e-08`; ONNX vs PureJava max abs diff `6.73e-08`; ONNX dynamic batch vs single max abs diff `0.0`.
+`train.py` uses a shared blocked temporal split (`trainer/common.py`, 7-window purge gap, `0` shared 16-tick chunks across train/val/test), dropout (`0.15`), mild label smoothing (`0.02`), ping/MSPT decorrelation on upsampled live training copies (`3×`), and 25% train-time packet-stall/jitter augmentation. On the current 41-feature model (`thr=0.85`):
+- **Overall held-out (`n=3,591`):** `ROC-AUC = 0.999919`, `P = 100.00%`, `R = 97.80%`, **`FPR = 0.000% (0/2,320)`** (`0.043%` under `high_jitter`, `0.086%` under `extreme_spike`).
+- **Synthetic held-out (`n=2,279`):** `ROC-AUC = 1.000000`, `P = 100.00%`, `R = 99.79%`, **`FPR = 0.000% (0/1,330)`**.
+- **Live + bot held-out (`n=1,312`):** `ROC-AUC = 0.999398`, `P = 100.00%`, `R = 91.93%`, **`FPR = 0.000% (0/990)`** (`0.101%` under `high_jitter`, `0.202%` under `extreme_spike`).
+- **Paired real-entity bot combat & item-use held-out:** `100.00%` TPR on `bot_real_cheat_killaura` (20/20), `bot_real_cheat_noslow` (23/23), `bot_real_cheat_smoothaim` (20/20), `bot_real_cheat_velocity` (20/20); **`0.00%` FPR** on `bot_real_legit_duel` (0/22) and `bot_real_legit_eat` (0/23).
+- **Parity:** PyTorch vs ONNX Runtime max abs diff `5.96e-08`; ONNX vs PureJava max abs diff `6.15e-08`; ONNX dynamic batch vs single max abs diff `0.0`.
 
 ### Performance & Integration Benchmark (`v1.9.8`, Paper & Fabric `26.4.1`)
 - **ONNX Runtime throughput (dynamic batching, `batchMaxSize=32, batchWaitMs=0`):**
