@@ -11,10 +11,10 @@ import java.util.Collections;
 
 /**
  * Off-main-thread ONNX Runtime inference engine with dynamic batching support.
- * Expects model input shape [batch, WINDOW_SIZE (64), NUM_FEATURES (38)] named "input",
+ * Expects model input shape [batch, WINDOW_SIZE (64), NUM_FEATURES (41)] named "input",
  * and output shape [batch, 1] probabilities in [0, 1].
  * Automatically detects whether the loaded model has a dynamic batch dimension;
- * falls back cleanly to per-window inference for static [1, 64, 38] overrides.
+ * falls back cleanly to per-window inference for static [1, 64, 41] overrides.
  */
 public final class OnnxInferenceEngine implements InferenceEngine {
     public static final int DEFAULT_MAX_BATCH_SIZE = 32;

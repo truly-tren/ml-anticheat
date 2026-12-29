@@ -18,6 +18,13 @@ public final class WindowScorer {
     private long lastAlertMs = 0L;
     private long lastPunishSignalMs = 0L;
     private boolean punishLatched = false;
+    private record BurstMark(long timestampMs, int points) {}
+
+    private int highConfStreak = 0;
+    private long lastBurstMs = -1_000_000L;
+    private long lastBurstSignalMs = -1_000_000L;
+    private final java.util.ArrayDeque<BurstMark> recentBursts = new java.util.ArrayDeque<>();
+    private boolean burstTriggeredThisUpdate = false;
 
     public WindowScorer(ScoringConfig config) {
         this.config = config;
@@ -31,7 +38,9 @@ public final class WindowScorer {
         lastWindowProb = FeatureSchema.clamp(windowProb, 0f, 1f);
 
         // Server lag grace: decay buffer and never accumulate false violations
+        burstTriggeredThisUpdate = false;
         if (serverMspt > cfg.maxMsptGrace) {
+            highConfStreak = 0;
             buffer = Math.max(0f, buffer - cfg.bufferDecayStep);
             return new ScoreResult(lastWindowProb, lastAggScore, buffer, false, false);
         }
@@ -82,7 +91,93 @@ public final class WindowScorer {
             lastPunishSignalMs = nowMs;
         }
 
+        // Slow-decay toggle-cheater burst tracker:
+        // - 2 consecutive p>=0.94 under <=150ms ping -> 2 pts (2 fights emits)
+        // - 2 consecutive p>=0.94 under 150..250ms ping -> 1 pt (closes 160-200ms fake-ping bypass safely)
+        // - single extreme p>=0.992 under <=150ms ping -> 1 pt (closes sub-1s toggle bypass; random 0.95 glitch = 0 pts)
+        if (cfg.burstTrackerEnabled) {
+            pruneBursts(nowMs, cfg.burstWindowMs);
+            boolean healthyPing = pingMs <= cfg.burstMaxPingMs;
+            boolean midPing = !healthyPing && pingMs <= cfg.burstHardMaxPingMs;
+            int earnedPoints = 0;
+            if ((healthyPing || midPing) && lastWindowProb >= cfg.burstWindowProb) {
+                highConfStreak++;
+                if (highConfStreak >= Math.max(2, cfg.burstConsecutiveWindows)) {
+                    earnedPoints = healthyPing ? 2 : 1;
+                } else if (healthyPing && lastWindowProb >= cfg.burstExtremeSingleProb) {
+                    earnedPoints = 1;
+                }
+            } else {
+                highConfStreak = 0;
+            }
+            if (earnedPoints > 0) {
+                boolean upgraded = false;
+                if (earnedPoints == 2 && !recentBursts.isEmpty() && recentBursts.peekLast().points() == 1
+                    && (nowMs - recentBursts.peekLast().timestampMs()) <= 2_500L) {
+                    recentBursts.removeLast();
+                    recentBursts.addLast(new BurstMark(nowMs, 2));
+                    lastBurstMs = nowMs;
+                    highConfStreak = 0;
+                    upgraded = true;
+                } else if ((nowMs - lastBurstMs) >= Math.max(1_000L, cfg.burstCooldownMs)) {
+                    lastBurstMs = nowMs;
+                    if (highConfStreak >= Math.max(2, cfg.burstConsecutiveWindows)) {
+                        highConfStreak = 0;
+                    }
+                    recentBursts.addLast(new BurstMark(nowMs, earnedPoints));
+                    upgraded = true;
+                }
+                int ptsReq = Math.max(Math.max(2, cfg.burstCountRequired) * 2, cfg.burstPointsRequired);
+                if (upgraded && sumBurstPoints() >= ptsReq
+                    && (nowMs - lastBurstSignalMs) >= Math.max(1_000L, cfg.burstCooldownMs)) {
+                    lastBurstSignalMs = nowMs;
+                    burstTriggeredThisUpdate = true;
+                }
+            }
+        }
+
         return new ScoreResult(lastWindowProb, agg, buffer, shouldAlert, shouldPunish);
+    }
+
+    /**
+     * Returns true once if the most recent {@link #update} completed a repeat high-confidence
+     * toggle-cheater burst (even when the fast suspicion buffer decayed back to 0 between fights).
+     */
+    public synchronized boolean consumeBurstSignal() {
+        ScoringConfig cfg = this.config;
+        if (!burstTriggeredThisUpdate) {
+            return false;
+        }
+        burstTriggeredThisUpdate = false;
+        return cfg.burstTrackerEnabled
+            && cfg.isPunishEnabled()
+            && !cfg.punishmentAction.equalsIgnoreCase("KICK");
+    }
+
+    public synchronized int getRecentBurstCount(long nowMs) {
+        pruneBursts(nowMs, config.burstWindowMs);
+        return recentBursts.size();
+    }
+
+    public synchronized int getRecentBurstPoints(long nowMs) {
+        pruneBursts(nowMs, config.burstWindowMs);
+        return sumBurstPoints();
+    }
+
+    private int sumBurstPoints() {
+        int sum = 0;
+        for (BurstMark m : recentBursts) sum += m.points();
+        return sum;
+    }
+
+    private void pruneBursts(long nowMs, long windowMs) {
+        if (windowMs <= 0L) {
+            recentBursts.clear();
+            return;
+        }
+        while (!recentBursts.isEmpty() && (nowMs - recentBursts.peekFirst().timestampMs()) > windowMs) {
+            recentBursts.removeFirst();
+        }
     }
 
     /**
@@ -178,6 +273,11 @@ public final class WindowScorer {
         lastAggScore = 0f;
         lastPunishSignalMs = 0L;
         punishLatched = false;
+        highConfStreak = 0;
+        lastBurstMs = -1_000_000L;
+        lastBurstSignalMs = -1_000_000L;
+        recentBursts.clear();
+        burstTriggeredThisUpdate = false;
     }
 
     public synchronized float getBuffer() { return buffer; }

@@ -67,6 +67,7 @@ public final class PlayerTelemetryState {
     // Recording label override ("legit" or "cheat", null = disabled)
     private volatile String recordLabel = null;
     private volatile String recordSessionId = null;
+    private volatile long lastContainerClickNettyMs = -1L;
     // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Burst/Charge, TNT, Crystals)
     private int mlVelocitySuppressTicks = 0;
     private int mlAirborneSuppressCapTicks = 0;
@@ -100,6 +101,8 @@ public final class PlayerTelemetryState {
     private final MiningBehaviorTracker miningTracker = new MiningBehaviorTracker();
     private final BaritoneDetector baritoneDetector = new BaritoneDetector();
     private final AttributeSwapDetector attributeSwapDetector = new AttributeSwapDetector();
+    private final ScaffoldDetector scaffoldDetector = new ScaffoldDetector();
+    private final InventoryMacroDetector inventoryMacroDetector = new InventoryMacroDetector();
     private final HoneypotOreTrap honeypotTrap = new HoneypotOreTrap();
     private final HoneypotEspTrap honeypotEspTrap = new HoneypotEspTrap();
 
@@ -198,6 +201,14 @@ public final class PlayerTelemetryState {
     public MiningBehaviorTracker getMiningTracker() { return miningTracker; }
     public BaritoneDetector getBaritoneDetector() { return baritoneDetector; }
     public AttributeSwapDetector getAttributeSwapDetector() { return attributeSwapDetector; }
+    public ScaffoldDetector getScaffoldDetector() { return scaffoldDetector; }
+    public InventoryMacroDetector getInventoryMacroDetector() { return inventoryMacroDetector; }
+    public void recordContainerClickNettyMs(long ms) { this.lastContainerClickNettyMs = ms; }
+    public long consumeContainerClickNettyMs(long fallbackMs) {
+        long v = this.lastContainerClickNettyMs;
+        this.lastContainerClickNettyMs = -1L;
+        return v > 0L ? v : fallbackMs;
+    }
     public HoneypotOreTrap getHoneypotTrap() { return honeypotTrap; }
     public HoneypotEspTrap getHoneypotEspTrap() { return honeypotEspTrap; }
 

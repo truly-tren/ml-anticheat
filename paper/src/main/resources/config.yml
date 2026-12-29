@@ -30,6 +30,17 @@ scoring:
   legit-decay-threshold: 0.45
   buffer-grow-scale: 12.0
   buffer-decay-step: 0.50
+  # Slow-decay burst tracker for ghost toggle-cheaters (2s ON / 10s OFF)
+  burst-tracker-enabled: true
+  burst-window-prob: 0.94
+  burst-extreme-single-prob: 0.992
+  burst-consecutive-windows: 2
+  burst-max-ping-ms: 150.0
+  burst-hard-max-ping-ms: 250.0
+  burst-cooldown-ms: 8000
+  burst-window-ms: 600000
+  burst-count-required: 2
+  burst-points-required: 4
 
 physics:
   enabled: true
@@ -126,6 +137,8 @@ auto-ban:
   # forever from staying stuck at 50/100). Strict fail-closed healthy-ping & MSPT gates apply.
   sustained-single-source-enabled: true
   sustained-max-ping-ms: 150.0
+  sustained-high-ping-max-ms: 250.0
+  sustained-high-ping-extra-events: 2
   sustained-ml-events-required: 6
   sustained-specialist-events-required: 5
   sustained-attr-swap-events-required: 5

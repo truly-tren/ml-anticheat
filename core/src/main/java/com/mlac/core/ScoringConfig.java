@@ -51,6 +51,19 @@ public final class ScoringConfig {
     // Alert cooldown (ms) to avoid alert spam
     public long alertCooldownMs = 2000L;
 
+    // Slow-decay toggle-cheater burst tracker (catches ghost cheaters toggling ON ~2s / OFF ~10s
+    // who bleed off the fast suspicion buffer between fights). Strictly fail-closed on ping/MSPT.
+    public boolean burstTrackerEnabled = true;
+    public float burstWindowProb = 0.94f;
+    public float burstExtremeSingleProb = 0.992f;
+    public int burstConsecutiveWindows = 2;
+    public float burstMaxPingMs = 150.0f;
+    public float burstHardMaxPingMs = 250.0f;
+    public long burstCooldownMs = 8_000L;
+    public long burstWindowMs = 10 * 60_000L;
+    public int burstCountRequired = 2;
+    public int burstPointsRequired = 4;
+
     public boolean isPunishEnabled() {
         if (punishmentAction == null) return false;
         return punishmentAction.equalsIgnoreCase("KICK")

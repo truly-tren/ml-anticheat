@@ -27,6 +27,9 @@ public final class HoneypotEspTrap {
     private int entityId = -1;
     private UUID entityUuid = null;
     private double bx, by, bz;
+    private float currentYaw = 0f;
+    private float currentPitch = 0f;
+    private long nextLookUpdateMs = 0L;
     private double aimHeightOffset = 1.2;
     private long spawnedAtMs = -1_000_000L;
     private long expiresAtMs = -1_000_000L;
@@ -77,12 +80,12 @@ public final class HoneypotEspTrap {
     public static SpawnCandidate randomSpawnCandidate(double px, double py, double pz, float playerYaw) {
         ThreadLocalRandom rng = ThreadLocalRandom.current();
         double sign = rng.nextBoolean() ? 1.0 : -1.0;
-        double relAngleDeg = sign * rng.nextDouble(95.0, 180.0);
+        double relAngleDeg = sign * rng.nextDouble(65.0, 180.0);
         double worldRad = Math.toRadians(playerYaw + relAngleDeg);
-        double dist = rng.nextDouble(12.0, 24.0);
+        double dist = rng.nextDouble(11.0, 26.0);
         double tx = px - Math.sin(worldRad) * dist;
         double tz = pz + Math.cos(worldRad) * dist;
-        double ty = py + rng.nextDouble(-2.0, 3.0);
+        double ty = py + rng.nextDouble(-4.0, 4.0);
         float yaw = rng.nextFloat(-180f, 180f);
         float pitch = rng.nextFloat(-18f, 18f);
         return new SpawnCandidate(tx, ty, tz, yaw, pitch);
@@ -120,8 +123,26 @@ public final class HoneypotEspTrap {
         this.expiresAtMs = nowMs + Math.max(1_000L, lifetimeMs);
         this.lastSpawnMs = nowMs;
         this.nextAllowedSpawnMs = nowMs + Math.max(1_000L, cooldownMs);
+        this.currentYaw = ThreadLocalRandom.current().nextFloat(-180f, 180f);
+        this.currentPitch = ThreadLocalRandom.current().nextFloat(-15f, 15f);
+        this.nextLookUpdateMs = nowMs + ThreadLocalRandom.current().nextLong(700L, 1_600L);
         this.stareTicks = 0;
         this.countedStareThisSpawn = false;
+    }
+
+    /**
+     * Periodically returns a subtle idle yaw/pitch update so smart clients cannot fingerprint
+     * a completely frozen bait entity. Returns null when no update is due.
+     */
+    public synchronized float[] maybeNextIdleLook(long nowMs) {
+        if (!active || nowMs < nextLookUpdateMs) {
+            return null;
+        }
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        currentYaw = FeatureSchema.wrapDegrees(currentYaw + rng.nextFloat(-35f, 35f));
+        currentPitch = FeatureSchema.clamp(currentPitch + rng.nextFloat(-12f, 12f), -35f, 35f);
+        nextLookUpdateMs = nowMs + rng.nextLong(700L, 1_800L);
+        return new float[]{currentYaw, currentPitch};
     }
 
     /**

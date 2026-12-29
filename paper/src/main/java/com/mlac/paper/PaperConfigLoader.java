@@ -34,6 +34,16 @@ final class PaperConfigLoader {
         cfg.legitDecayThreshold = (float) c.getDouble("scoring.legit-decay-threshold", cfg.legitDecayThreshold);
         cfg.bufferGrowScale = (float) c.getDouble("scoring.buffer-grow-scale", cfg.bufferGrowScale);
         cfg.bufferDecayStep = (float) c.getDouble("scoring.buffer-decay-step", cfg.bufferDecayStep);
+        cfg.burstTrackerEnabled = c.getBoolean("scoring.burst-tracker-enabled", cfg.burstTrackerEnabled);
+        cfg.burstWindowProb = (float) c.getDouble("scoring.burst-window-prob", cfg.burstWindowProb);
+        cfg.burstExtremeSingleProb = (float) c.getDouble("scoring.burst-extreme-single-prob", cfg.burstExtremeSingleProb);
+        cfg.burstConsecutiveWindows = c.getInt("scoring.burst-consecutive-windows", cfg.burstConsecutiveWindows);
+        cfg.burstMaxPingMs = (float) c.getDouble("scoring.burst-max-ping-ms", cfg.burstMaxPingMs);
+        cfg.burstHardMaxPingMs = (float) c.getDouble("scoring.burst-hard-max-ping-ms", cfg.burstHardMaxPingMs);
+        cfg.burstCooldownMs = c.getLong("scoring.burst-cooldown-ms", cfg.burstCooldownMs);
+        cfg.burstWindowMs = c.getLong("scoring.burst-window-ms", cfg.burstWindowMs);
+        cfg.burstCountRequired = c.getInt("scoring.burst-count-required", cfg.burstCountRequired);
+        cfg.burstPointsRequired = c.getInt("scoring.burst-points-required", cfg.burstPointsRequired);
         return cfg;
     }
 
@@ -103,6 +113,8 @@ final class PaperConfigLoader {
         ab.specialistCooldownMs = c.getLong("auto-ban.specialist-cooldown-ms", ab.specialistCooldownMs);
         ab.sustainedSingleSourceEnabled = c.getBoolean("auto-ban.sustained-single-source-enabled", ab.sustainedSingleSourceEnabled);
         ab.sustainedMaxPingMs = (float) c.getDouble("auto-ban.sustained-max-ping-ms", ab.sustainedMaxPingMs);
+        ab.sustainedHighPingMaxMs = (float) c.getDouble("auto-ban.sustained-high-ping-max-ms", ab.sustainedHighPingMaxMs);
+        ab.sustainedHighPingExtraEvents = c.getInt("auto-ban.sustained-high-ping-extra-events", ab.sustainedHighPingExtraEvents);
         ab.sustainedMlEventsRequired = c.getInt("auto-ban.sustained-ml-events-required", ab.sustainedMlEventsRequired);
         ab.sustainedSpecialistEventsRequired = c.getInt("auto-ban.sustained-specialist-events-required", ab.sustainedSpecialistEventsRequired);
         ab.sustainedAttrSwapEventsRequired = c.getInt("auto-ban.sustained-attr-swap-events-required", ab.sustainedAttrSwapEventsRequired);

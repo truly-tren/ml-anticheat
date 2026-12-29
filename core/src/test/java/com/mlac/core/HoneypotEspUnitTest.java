@@ -51,14 +51,14 @@ class HoneypotEspUnitTest {
         assertTrue(idB >= 1 && idB != refId && idB != idA);
         assertTrue(idA < 1_900_000_000, "Bait ID must not use the old fixed 1.9B fingerprint range");
 
-        // Spawn candidates stay 12-24 blocks away horizontally with varied positions
+        // Spawn candidates stay 11-26 blocks away horizontally with varied positions
         double minDist = Double.MAX_VALUE;
         double maxDist = 0.0;
         for (int i = 0; i < 40; i++) {
             HoneypotEspTrap.SpawnCandidate c = HoneypotEspTrap.randomSpawnCandidate(0.0, 64.0, 0.0, 0f);
             double horiz = Math.hypot(c.x(), c.z());
-            assertTrue(horiz >= 11.9 && horiz <= 24.1, "Unexpected horiz dist: " + horiz);
-            assertTrue(c.y() >= 62.0 && c.y() <= 67.0, "Unexpected y: " + c.y());
+            assertTrue(horiz >= 10.9 && horiz <= 26.1, "Unexpected horiz dist: " + horiz);
+            assertTrue(c.y() >= 60.0 && c.y() <= 68.0, "Unexpected y: " + c.y());
             minDist = Math.min(minDist, horiz);
             maxDist = Math.max(maxDist, horiz);
         }

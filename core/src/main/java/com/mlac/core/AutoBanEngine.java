@@ -46,7 +46,9 @@ public final class AutoBanEngine {
         ML,
         BARITONE,
         XRAY_HEURISTIC,
-        ATTRIBUTE_SWAP
+        ATTRIBUTE_SWAP,
+        SCAFFOLD,
+        INVENTORY_MACRO
     }
 
     public record EvidenceEntry(
@@ -140,12 +142,20 @@ public final class AutoBanEngine {
         int attrSwapPoints = 0;
         long lastAttrSwapMs = -1_000_000_000L;
 
+        int scaffoldPoints = 0;
+        long lastScaffoldMs = -1_000_000_000L;
+
+        int inventoryMacroPoints = 0;
+        long lastInventoryMacroMs = -1_000_000_000L;
+
         // Tier 3 sustained single-source counters (only incremented under healthy ping & MSPT)
         int mlSustainedCount = 0;
         int baritoneSustainedCount = 0;
         int xraySustainedCount = 0;
         int espStareSustainedCount = 0;
         int attrSwapSustainedCount = 0;
+        int scaffoldSustainedCount = 0;
+        int inventoryMacroSustainedCount = 0;
 
         final Deque<EvidenceEntry> history = new ArrayDeque<>(MAX_EVIDENCE_HISTORY);
 
@@ -159,11 +169,15 @@ public final class AutoBanEngine {
                 xrayPoints = 0;
                 espStarePoints = 0;
                 attrSwapPoints = 0;
+                scaffoldPoints = 0;
+                inventoryMacroPoints = 0;
                 mlSustainedCount = 0;
                 baritoneSustainedCount = 0;
                 xraySustainedCount = 0;
                 espStareSustainedCount = 0;
                 attrSwapSustainedCount = 0;
+                scaffoldSustainedCount = 0;
+                inventoryMacroSustainedCount = 0;
                 history.clear();
             }
         }
@@ -177,7 +191,8 @@ public final class AutoBanEngine {
         }
 
         int consensusScore() {
-            return physicsPoints + mlPoints + baritonePoints + xrayPoints + espStarePoints + attrSwapPoints;
+            return physicsPoints + mlPoints + baritonePoints + xrayPoints + espStarePoints
+                + attrSwapPoints + scaffoldPoints + inventoryMacroPoints;
         }
 
         boolean isEmpty() {
@@ -190,11 +205,15 @@ public final class AutoBanEngine {
                 && xrayPoints == 0
                 && espStarePoints == 0
                 && attrSwapPoints == 0
+                && scaffoldPoints == 0
+                && inventoryMacroPoints == 0
                 && mlSustainedCount == 0
                 && baritoneSustainedCount == 0
                 && xraySustainedCount == 0
                 && espStareSustainedCount == 0
                 && attrSwapSustainedCount == 0
+                && scaffoldSustainedCount == 0
+                && inventoryMacroSustainedCount == 0
                 && history.isEmpty();
         }
     }
@@ -430,7 +449,8 @@ public final class AutoBanEngine {
 
             pe.decayIfStale(nowMs, cfg.evidenceDecayMs);
 
-            boolean sustainedEligiblePing = !highPing && pingMs <= cfg.sustainedMaxPingMs;
+            boolean sustainedEligiblePing = !highPing && pingMs <= cfg.sustainedHighPingMaxMs;
+            int sustainedExtra = (!highPing && pingMs > cfg.sustainedMaxPingMs) ? Math.max(0, cfg.sustainedHighPingExtraEvents) : 0;
             boolean counted = switch (type) {
                 case HONEYPOT_ESP_ATTACK -> {
                     if (highPing && (nowMs - pe.lastEspAttackMs) < cfg.highPingHoneypotCooldownMs) yield false;
@@ -491,6 +511,22 @@ public final class AutoBanEngine {
                     if (sustainedEligiblePing) pe.attrSwapSustainedCount++;
                     yield true;
                 }
+                case SCAFFOLD -> {
+                    long cd = (long) Math.ceil(cfg.specialistCooldownMs * cdMult);
+                    if ((nowMs - pe.lastScaffoldMs) < cd) yield false;
+                    pe.lastScaffoldMs = nowMs;
+                    pe.scaffoldPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.scaffoldPoints + specPts);
+                    if (sustainedEligiblePing) pe.scaffoldSustainedCount++;
+                    yield true;
+                }
+                case INVENTORY_MACRO -> {
+                    long cd = (long) Math.ceil(cfg.specialistCooldownMs * cdMult);
+                    if ((nowMs - pe.lastInventoryMacroMs) < cd) yield false;
+                    pe.lastInventoryMacroMs = nowMs;
+                    pe.inventoryMacroPoints = Math.min(cfg.specialistMaxPointsPerSource, pe.inventoryMacroPoints + specPts);
+                    if (sustainedEligiblePing) pe.inventoryMacroSustainedCount++;
+                    yield true;
+                }
             };
 
             if (!counted) {
@@ -515,18 +551,19 @@ public final class AutoBanEngine {
                     tier = "TIER2_CONSENSUS";
                     reason = String.format(
                         Locale.ROOT,
-                        "Consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d, attrSwap=%d)",
+                        "Consensus score %d/%d (physics=%d, ml=%d, baritone=%d, xray=%d, espStare=%d, attrSwap=%d, scaffold=%d, invMacro=%d)",
                         score, cfg.consensusScoreRequired,
                         pe.physicsPoints,
-                        pe.mlPoints, pe.baritonePoints, pe.xrayPoints, pe.espStarePoints, pe.attrSwapPoints
+                        pe.mlPoints, pe.baritonePoints, pe.xrayPoints, pe.espStarePoints,
+                        pe.attrSwapPoints, pe.scaffoldPoints, pe.inventoryMacroPoints
                     );
                 }
             }
 
             if (tier == null && cfg.sustainedSingleSourceEnabled && sustainedEligiblePing) {
-                int mlReq = Math.max(2, cfg.sustainedMlEventsRequired);
-                int specReq = Math.max(2, cfg.sustainedSpecialistEventsRequired);
-                int swapReq = Math.max(2, cfg.sustainedAttrSwapEventsRequired);
+                int mlReq = Math.max(2, cfg.sustainedMlEventsRequired) + sustainedExtra;
+                int specReq = Math.max(2, cfg.sustainedSpecialistEventsRequired) + sustainedExtra;
+                int swapReq = Math.max(2, cfg.sustainedAttrSwapEventsRequired) + sustainedExtra;
                 if (pe.mlSustainedCount >= mlReq) {
                     tier = "TIER3_SUSTAINED_ML";
                     reason = "Sustained high-confidence ML detections (" + pe.mlSustainedCount + "/" + mlReq + ")";
@@ -542,6 +579,12 @@ public final class AutoBanEngine {
                 } else if (pe.attrSwapSustainedCount >= swapReq) {
                     tier = "TIER3_SUSTAINED_ATTR_SWAP";
                     reason = "Sustained automated attribute-swap detections (" + pe.attrSwapSustainedCount + "/" + swapReq + ")";
+                } else if (pe.scaffoldSustainedCount >= specReq) {
+                    tier = "TIER3_SUSTAINED_SCAFFOLD";
+                    reason = "Sustained Scaffold/bridging detections (" + pe.scaffoldSustainedCount + "/" + specReq + ")";
+                } else if (pe.inventoryMacroSustainedCount >= specReq) {
+                    tier = "TIER3_SUSTAINED_INVENTORY_MACRO";
+                    reason = "Sustained inventory automation detections (" + pe.inventoryMacroSustainedCount + "/" + specReq + ")";
                 }
             }
 
@@ -910,7 +953,7 @@ public final class AutoBanEngine {
             boolean inGrace = nowMs < pe.graceUntilMs;
             return String.format(
                 Locale.ROOT,
-                "pts=%d/%d esp=%s ore=%s phys=%d ml=%d(s=%d) bar=%d(s=%d) xray=%d(s=%d) stare=%d(s=%d) swap=%d(s=%d) hist=%d grace=%s latched=%s wave=%s banned=%s",
+                "pts=%d/%d esp=%s ore=%s phys=%d ml=%d(s=%d) bar=%d(s=%d) xray=%d(s=%d) stare=%d(s=%d) swap=%d(s=%d) scaf=%d(s=%d) inv=%d(s=%d) hist=%d grace=%s latched=%s wave=%s banned=%s",
                 pe.consensusScore(), cfg.consensusScoreRequired,
                 formatHalfUnits(pe.espAttackHalfUnits), formatHalfUnits(pe.oreHitHalfUnits), pe.physicsPoints,
                 pe.mlPoints, pe.mlSustainedCount,
@@ -918,6 +961,8 @@ public final class AutoBanEngine {
                 pe.xrayPoints, pe.xraySustainedCount,
                 pe.espStarePoints, pe.espStareSustainedCount,
                 pe.attrSwapPoints, pe.attrSwapSustainedCount,
+                pe.scaffoldPoints, pe.scaffoldSustainedCount,
+                pe.inventoryMacroPoints, pe.inventoryMacroSustainedCount,
                 pe.history.size(), inGrace, pe.bannedLatched, pendingWave, knownBanned
             );
         }

@@ -15,6 +15,7 @@ import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
+import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
@@ -25,7 +26,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.AttackRange;
 import net.minecraft.world.item.component.Fireworks;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
@@ -142,6 +146,10 @@ public abstract class ServerGamePacketListenerImplMixin {
 
             // Honeypot bait-ore trap (direct hit = X-Ray, adjacent = seamless stone restore)
             long nowMs = System.currentTimeMillis();
+            if (progress >= 1.0f) {
+                // Instamine blocks only send START_DESTROY_BLOCK (never STOP_DESTROY_BLOCK)
+                MlAntiCheatFabric.restoreNeighborBaitsForOthers(player, pos);
+            }
             HoneypotOreTrap.MineReaction reaction = st.getHoneypotTrap().onStartBreak(pos.getX(), pos.getY(), pos.getZ());
             for (int[] rp : reaction.positionsToRestore()) {
                 BlockPos restorePos = new BlockPos(rp[0], rp[1], rp[2]);
@@ -198,8 +206,10 @@ public abstract class ServerGamePacketListenerImplMixin {
                     BlockPos pos = packet.getPos();
                     player.connection.send(new ClientboundBlockUpdatePacket(pos, player.level().getBlockState(pos)));
                     ci.cancel();
+                    return;
                 }
             }
+            MlAntiCheatFabric.restoreNeighborBaitsForOthers(player, packet.getPos());
         } else if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
             st.onAbortBreak();
             st.getPhysics().clearPendingCancelBreak();
@@ -213,12 +223,81 @@ public abstract class ServerGamePacketListenerImplMixin {
         }
     }
 
+    @org.spongepowered.asm.mixin.Unique
+    private boolean mlac$preUseWasSolid = false;
+
     @Inject(method = "handleUseItemOn", at = @At("HEAD"))
     private void mlac$onUseItemOn(ServerboundUseItemOnPacket packet, CallbackInfo ci) {
+        mlac$preUseWasSolid = true;
         if (player == null || !player.level().getServer().isSameThread()) return;
         AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
         if (engine == null) return;
-        engine.getOrCreate(player.getUUID(), player.getGameProfile().name()).onBlockPlace();
+        PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+        st.onBlockPlace();
+        net.minecraft.world.phys.BlockHitResult hr = packet.hitResult();
+        BlockPos placed = hr.getBlockPos().relative(hr.getDirection());
+        ItemStack held = player.getItemInHand(packet.hand());
+        if (held.getItem() instanceof BlockItem bi && bi.getBlock().defaultBlockState().isSolid()) {
+            mlac$preUseWasSolid = player.level().getBlockState(placed).isSolid();
+        }
+    }
+
+    @Inject(method = "handleUseItemOn", at = @At("TAIL"))
+    private void mlac$afterUseItemOn(ServerboundUseItemOnPacket packet, CallbackInfo ci) {
+        if (mlac$preUseWasSolid || player == null || !player.level().getServer().isSameThread()) return;
+        mlac$preUseWasSolid = true;
+        AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
+        if (engine == null) return;
+        net.minecraft.world.phys.BlockHitResult hr = packet.hitResult();
+        BlockPos placed = hr.getBlockPos().relative(hr.getDirection());
+        if (!player.level().getBlockState(placed).isSolid()) return;
+        PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+        float ping = st.getEffectivePingMs(player.connection.latency());
+        float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+        String scafAlert = st.getScaffoldDetector().onBlockPlace(
+            placed.getX(), placed.getY(), placed.getZ(),
+            player.getX(), player.getY(), player.getZ(),
+            player.getXRot(), player.isShiftKeyDown(),
+            player.isInWater() || player.isInLava(),
+            player.isFallFlying() || player.isAutoSpinAttack(),
+            player.isPassenger(),
+            ping, mspt, com.mlac.core.PhysicsState.monotonicMs()
+        );
+        if (scafAlert != null) {
+            MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), scafAlert, ping, mspt);
+            MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.SCAFFOLD, scafAlert, ping, mspt);
+        }
+    }
+
+    @Inject(method = "handleContainerClick", at = @At("HEAD"))
+    private void mlac$onContainerClick(ServerboundContainerClickPacket packet, CallbackInfo ci) {
+        if (player == null || !player.level().getServer().isSameThread()) return;
+        AsyncAntiCheatEngine engine = MlAntiCheatFabric.getEngine();
+        if (engine == null) return;
+        PlayerTelemetryState st = engine.getOrCreate(player.getUUID(), player.getGameProfile().name());
+        boolean quickOrSwap = packet.containerInput() == ContainerInput.QUICK_MOVE
+            || packet.containerInput() == ContainerInput.SWAP;
+        double hs = Math.hypot(player.getDeltaMovement().x, player.getDeltaMovement().z);
+        BlockState below = player.getBlockStateOn();
+        boolean onIce = below.is(Blocks.ICE) || below.is(Blocks.PACKED_ICE) || below.is(Blocks.BLUE_ICE) || below.is(Blocks.FROSTED_ICE);
+        boolean movingFast = !player.isInWater() && !player.isInLava() && !player.isFallFlying() && !player.isPassenger()
+            && player.hurtTime == 0 && player.onGround() && !onIce && (player.isSprinting() || hs >= 0.14);
+        int slot = packet.slotNum();
+        int btn = packet.buttonNum();
+        boolean isTotemItem = player.containerMenu.getCarried().is(Items.TOTEM_OF_UNDYING)
+            || (slot >= 0 && slot < player.containerMenu.slots.size() && player.containerMenu.getSlot(slot).getItem().is(Items.TOTEM_OF_UNDYING))
+            || (btn >= 0 && btn < 9 && player.getInventory().getItem(btn).is(Items.TOTEM_OF_UNDYING));
+        long clickMs = st.consumeContainerClickNettyMs(com.mlac.core.PhysicsState.monotonicMs());
+        float ping = st.getEffectivePingMs(player.connection.latency());
+        float mspt = player.level().getServer().getCurrentSmoothedTickTime();
+        String invAlert = st.getInventoryMacroDetector().onContainerClick(
+            packet.containerId(), slot, btn,
+            quickOrSwap, movingFast, isTotemItem, ping, mspt, clickMs
+        );
+        if (invAlert != null) {
+            MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), invAlert, ping, mspt);
+            MlAntiCheatFabric.recordBanSignal(player.getUUID(), player.getGameProfile().name(), AutoBanEngine.SignalType.INVENTORY_MACRO, invAlert, ping, mspt);
+        }
     }
 
     @Inject(method = "handleUseItem", at = @At("HEAD"))

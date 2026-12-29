@@ -41,8 +41,12 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -54,7 +58,9 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.UseEffects;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
@@ -342,8 +348,8 @@ public final class MlAntiCheatFabric implements ModInitializer {
                         AutoBanEngine.StatusSnapshot ab = AUTO_BAN_ENGINE.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d batches=%d(avg=%.1f) coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
-                            s.backend(), s.trackedPlayers(), s.inferencesRun(), ENGINE.batchesRun(), ENGINE.avgBatchSize(), s.coalescedWindows(), s.droppedWindows(),
+                            "[MLAC] backend=%s players=%d inferences=%d batches=%d(avg=%.1f,fallbacks=%d) coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
+                            s.backend(), s.trackedPlayers(), s.inferencesRun(), ENGINE.batchesRun(), ENGINE.avgBatchSize(), ENGINE.batchFallbacks(), s.coalescedWindows(), s.droppedWindows(),
                             s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.maxWaitMicros() / 1000.0,
                             s.queueDepth(), s.peakQueueDepth(),
                             mspt, ANTI_ESP != null ? ANTI_ESP.totalHiddenPairs() : 0,
@@ -613,28 +619,113 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 emitPhysicsAlert(sp.getGameProfile().name(), alert, pingMs, mspt);
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_STARE, alert, pingMs, mspt);
             }
+            float[] idleLook = trap.maybeNextIdleLook(nowMs);
+            if (idleLook != null) {
+                byte yRot = (byte) (idleLook[0] * 256.0F / 360.0F);
+                byte xRot = (byte) (idleLook[1] * 256.0F / 360.0F);
+                sp.connection.send(new ClientboundMoveEntityPacket.Rot(trap.getEntityId(), yRot, xRot, true));
+                sendBaitHeadRotation(sp, trap.getEntityId(), yRot);
+            }
             return;
         }
         if (skipBait || ANTI_ESP == null || !ANTI_ESP.enabled || !trap.canSpawn(nowMs)) return;
 
-        // Try multiple randomized off-screen locations inside solid occluding blocks
-        for (int attempt = 0; attempt < 6; attempt++) {
+        // Prefer occluded air pockets (defeats isInsideWall() cheat filters), falling back to solid occlusion
+        HoneypotEspTrap.SpawnCandidate chosen = null;
+        for (int attempt = 0; attempt < 14; attempt++) {
             HoneypotEspTrap.SpawnCandidate cand = HoneypotEspTrap.randomSpawnCandidate(
                 sp.getX(), sp.getY(), sp.getZ(), sp.getYRot()
             );
-            if (!isBaitOccluded(sp, level, cand.x(), cand.y(), cand.z())) {
-                continue;
+            if (isOccludedAirPocket(sp, level, cand.x(), cand.y(), cand.z())) {
+                chosen = cand;
+                break;
             }
-            int fakeId = HoneypotEspTrap.allocateEntityIdNear(sp.getId(), id -> level.getEntity(id) != null);
-            UUID fakeUuid = UUID.randomUUID();
-            net.minecraft.world.entity.EntityType<?> fakeType = pickRandomBaitType();
-            double aimHeight = fakeType == EntityTypes.ENDERMAN ? 1.8 : (fakeType == EntityTypes.SPIDER ? 0.6 : 1.2);
-            sp.connection.send(new ClientboundAddEntityPacket(
-                fakeId, fakeUuid, cand.x(), cand.y(), cand.z(),
-                cand.pitch(), cand.yaw(), fakeType, 0, Vec3.ZERO, cand.yaw()
-            ));
-            trap.recordSpawnRandomized(fakeId, fakeUuid, cand.x(), cand.y(), cand.z(), nowMs, aimHeight);
-            break;
+        }
+        if (chosen == null) {
+            for (int attempt = 0; attempt < 6; attempt++) {
+                HoneypotEspTrap.SpawnCandidate cand = HoneypotEspTrap.randomSpawnCandidate(
+                    sp.getX(), sp.getY(), sp.getZ(), sp.getYRot()
+                );
+                if (isBaitOccluded(sp, level, cand.x(), cand.y(), cand.z())) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) return;
+
+        int fakeId = HoneypotEspTrap.allocateEntityIdNear(sp.getId(), id -> level.getEntity(id) != null);
+        UUID fakeUuid = UUID.randomUUID();
+        net.minecraft.world.entity.EntityType<?> fakeType = pickRandomBaitType();
+        double aimHeight = fakeType == EntityTypes.ENDERMAN ? 1.8 : (fakeType == EntityTypes.SPIDER ? 0.6 : 1.2);
+        sp.connection.send(new ClientboundAddEntityPacket(
+            fakeId, fakeUuid, chosen.x(), chosen.y(), chosen.z(),
+            chosen.pitch(), chosen.yaw(), fakeType, 0, Vec3.ZERO, chosen.yaw()
+        ));
+        sendBaitEquipment(sp, fakeId, fakeType);
+        trap.recordSpawnRandomized(fakeId, fakeUuid, chosen.x(), chosen.y(), chosen.z(), nowMs, aimHeight);
+    }
+
+    private static void sendBaitHeadRotation(ServerPlayer sp, int entityId, byte yHeadRot) {
+        io.netty.buffer.ByteBuf raw = io.netty.buffer.Unpooled.buffer(8);
+        try {
+            net.minecraft.network.FriendlyByteBuf buf = new net.minecraft.network.FriendlyByteBuf(raw);
+            buf.writeVarInt(entityId);
+            buf.writeByte(yHeadRot);
+            ClientboundRotateHeadPacket pkt = ClientboundRotateHeadPacket.STREAM_CODEC.decode(buf);
+            sp.connection.send(pkt);
+        } catch (Throwable ignored) {
+        } finally {
+            raw.release();
+        }
+    }
+
+    private static void sendBaitEquipment(ServerPlayer sp, int entityId, net.minecraft.world.entity.EntityType<?> type) {
+        java.util.List<com.mojang.datafixers.util.Pair<EquipmentSlot, ItemStack>> eq = null;
+        if (type == EntityTypes.SKELETON) {
+            eq = java.util.List.of(com.mojang.datafixers.util.Pair.of(EquipmentSlot.MAINHAND, new ItemStack(Items.BOW)));
+        } else if (type == EntityTypes.ZOMBIE || type == EntityTypes.HUSK || type == EntityTypes.ZOMBIE_VILLAGER) {
+            int roll = java.util.concurrent.ThreadLocalRandom.current().nextInt(4);
+            if (roll == 0) {
+                eq = java.util.List.of(com.mojang.datafixers.util.Pair.of(EquipmentSlot.HEAD, new ItemStack(Items.IRON_HELMET)));
+            } else if (roll == 1) {
+                eq = java.util.List.of(com.mojang.datafixers.util.Pair.of(EquipmentSlot.MAINHAND, new ItemStack(Items.IRON_SWORD)));
+            }
+        }
+        if (eq != null) {
+            sp.connection.send(new ClientboundSetEquipmentPacket(entityId, eq));
+        }
+    }
+
+    private static boolean isOccludedAirPocket(ServerPlayer sp, ServerLevel level, double tx, double ty, double tz) {
+        BlockPos feetPos = BlockPos.containing(tx, ty + 0.2, tz);
+        BlockPos headPos = BlockPos.containing(tx, ty + 1.5, tz);
+        BlockPos floorPos = BlockPos.containing(tx, ty - 0.5, tz);
+        if (level.getBlockState(feetPos).canOcclude() || level.getBlockState(headPos).canOcclude()) {
+            return false;
+        }
+        if (!level.getBlockState(floorPos).canOcclude()) {
+            return false;
+        }
+        return isBaitOccluded(sp, level, tx, ty, tz);
+    }
+
+    public static void restoreNeighborBaitsForOthers(ServerPlayer breaker, BlockPos brokenPos) {
+        if (ENGINE == null || breaker == null || brokenPos == null) return;
+        ServerLevel level = breaker.level();
+        UUID breakerId = breaker.getUUID();
+        int bx = brokenPos.getX(), by = brokenPos.getY(), bz = brokenPos.getZ();
+        for (ServerPlayer other : level.players()) {
+            if (other.getUUID().equals(breakerId)) continue;
+            PlayerTelemetryState ost = ENGINE.get(other.getUUID());
+            if (ost == null) continue;
+            var restore = ost.getHoneypotTrap().onNeighborExposed(bx, by, bz);
+            if (!restore.isEmpty()) {
+                for (int[] rp : restore) {
+                    BlockPos restorePos = new BlockPos(rp[0], rp[1], rp[2]);
+                    other.connection.send(new ClientboundBlockUpdatePacket(restorePos, level.getBlockState(restorePos)));
+                }
+            }
         }
     }
 
@@ -655,11 +746,6 @@ public final class MlAntiCheatFabric implements ModInitializer {
     }
 
     private static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, double tx, double ty, double tz) {
-        BlockPos feetPos = BlockPos.containing(tx, ty + 0.2, tz);
-        BlockPos headPos = BlockPos.containing(tx, ty + 1.5, tz);
-        if (!level.getBlockState(feetPos).canOcclude() || !level.getBlockState(headPos).canOcclude()) {
-            return false;
-        }
         Vec3 vEye = sp.getEyePosition();
         Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
         Vec3 tFeet = new Vec3(tx, ty + 0.3, tz);

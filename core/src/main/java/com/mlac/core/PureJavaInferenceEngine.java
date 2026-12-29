@@ -7,7 +7,7 @@ import com.google.gson.JsonObject;
 /**
  * Pure-Java fallback inference engine matching PyTorch BehaviorConvGRU exactly:
  *   z-score norm -> clamp[-10,10]
- *   -> Conv1d(38->C, k=5, pad=2) + GELU
+ *   -> Conv1d(41->C, k=5, pad=2) + GELU
  *   -> Conv1d(C->C, k=3, pad=1) + GELU
  *   -> GRU(C, H, batch_first=True)
  *   -> MeanPool + MaxPool -> Linear(2H->D) + GELU -> Linear(D->1) + Sigmoid

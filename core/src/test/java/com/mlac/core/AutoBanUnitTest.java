@@ -69,12 +69,21 @@ class AutoBanUnitTest {
         AutoBanEngine engine = new AutoBanEngine(cfg, tempDir, s -> {}, bans::add);
         long t = 7_000_000L;
 
-        // 1. High-ping player (200ms > sustainedMaxPingMs=150ms) must NEVER trigger Tier 3 solo
+        // 1. High-ping player (270ms > sustainedHighPingMaxMs=250ms) must NEVER trigger Tier 3 solo
         UUID laggy = UUID.randomUUID();
         for (int i = 0; i < 10; i++) {
-            assertNull(engine.recordSignal(laggy, "Laggy", AutoBanEngine.SignalType.ML, "ml " + i, 200f, 12f, 50, t + i * 20_000L));
+            assertNull(engine.recordSignal(laggy, "Laggy", AutoBanEngine.SignalType.ML, "ml " + i, 270f, 12f, 50, t + i * 25_000L));
         }
-        assertTrue(bans.isEmpty(), "Tier 3 single-source escalation must not ban above sustainedMaxPingMs");
+        assertTrue(bans.isEmpty(), "Tier 3 single-source escalation must not ban above sustainedHighPingMaxMs");
+
+        // 1b. Moderate/fake-ping player (180ms in 150..250ms) needs +2 extra repeats (8 ML events total)
+        UUID fakePing = UUID.randomUUID();
+        for (int i = 0; i < 7; i++) {
+            assertNull(engine.recordSignal(fakePing, "FakePing", AutoBanEngine.SignalType.ML, "ml " + i, 180f, 12f, 50, t + i * 15_000L));
+        }
+        AutoBanEngine.BanDecision fpDec = engine.recordSignal(fakePing, "FakePing", AutoBanEngine.SignalType.ML, "ml 7", 180f, 12f, 50, t + 7 * 15_000L);
+        assertNotNull(fpDec);
+        assertEquals("TIER3_SUSTAINED_ML", fpDec.tier());
 
         // 2. Low-ping cheater repeating pure ML hits 50/100 on events 1-5, then Tier 3 bans on event 6
         UUID mlSpam = UUID.randomUUID();
@@ -104,7 +113,7 @@ class AutoBanUnitTest {
         assertNotNull(barDec);
         assertEquals("TIER3_SUSTAINED_BARITONE", barDec.tier());
 
-        assertEquals(3, bans.size());
+        assertEquals(4, bans.size());
     }
 
     @Test

@@ -195,6 +195,11 @@ public final class ChunkBaitInjector {
                 worldVein.add(new int[]{baseWorldX + nx, nwy, baseWorldZ + nz});
             }
 
+            if (localVein.size() < HoneypotOreTrap.minVeinSize(family)) {
+                trap.markChunkSeeded(chunkX, chunkZ);
+                return pkt;
+            }
+
             BlockState anchorHost = targetStates.get(anchorLx, anchorLy, anchorLz);
             boolean anchorDeep = anchorHost.is(Blocks.DEEPSLATE) || anchorHost.is(Blocks.TUFF) || anchorWy < 0;
             String oreName = isNether

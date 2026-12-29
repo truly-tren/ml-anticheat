@@ -58,8 +58,12 @@ public final class AutoBanConfig {
     // Tier 3: Sustained single-source escalation (prevents a cheater running one ML-only or
     // specialist hack forever from staying stuck at 50/100). Strict fail-closed gates apply:
     // healthy ping (<= sustainedMaxPingMs), healthy MSPT, and cooldown-separated repeats.
+    // Under moderate ping (sustainedMaxPingMs..sustainedHighPingMaxMs), extra repeats are required
+    // so 160-200ms fake-ping spoofers cannot stay immune forever while real lag gets extra headroom.
     public boolean sustainedSingleSourceEnabled = true;
     public float sustainedMaxPingMs = 150.0f;
+    public float sustainedHighPingMaxMs = 250.0f;
+    public int sustainedHighPingExtraEvents = 2;
     public int sustainedMlEventsRequired = 6;
     public int sustainedSpecialistEventsRequired = 5;
     public int sustainedAttrSwapEventsRequired = 5;

@@ -45,9 +45,13 @@ import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
+import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
@@ -64,8 +68,11 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.AttackRange;
 import net.minecraft.world.item.component.Fireworks;
 import net.minecraft.world.item.component.UseEffects;
@@ -91,7 +98,12 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.entity.EntityResurrectEvent;
 import io.papermc.paper.event.player.PrePlayerAttackEntityEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -341,8 +353,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         AutoBanEngine.StatusSnapshot ab = autoBanEngine.status(System.currentTimeMillis());
                         String msg = String.format(
                             Locale.ROOT,
-                            "[MLAC] backend=%s players=%d inferences=%d batches=%d(avg=%.1f) coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
-                            s.backend(), s.trackedPlayers(), s.inferencesRun(), engine.batchesRun(), engine.avgBatchSize(), s.coalescedWindows(), s.droppedWindows(),
+                            "[MLAC] backend=%s players=%d inferences=%d batches=%d(avg=%.1f,fallbacks=%d) coalesced=%d dropped=%d alerts=%d recorded=%d avg=%.1fus waitMax=%.1fms queue=%d(peak=%d) mspt=%.2f espHidden=%d mode=%s autoban=%s(trig=%d,ban=%d,sup=%d,wave=%d,breaker=%s)",
+                            s.backend(), s.trackedPlayers(), s.inferencesRun(), engine.batchesRun(), engine.avgBatchSize(), engine.batchFallbacks(), s.coalescedWindows(), s.droppedWindows(),
                             s.totalAlerts(), s.recordedWindows(), s.avgInferenceMicros(), s.maxWaitMicros() / 1000.0,
                             s.queueDepth(), s.peakQueueDepth(),
                             mspt, antiEsp.totalHiddenPairs(),
@@ -553,6 +565,32 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.ATTRIBUTE_SWAP, swapAlert, ping, mspt);
                 });
             }
+        } else if (msg instanceof ServerboundContainerClickPacket cc) {
+            boolean quickOrSwap = cc.containerInput() == ContainerInput.QUICK_MOVE
+                || cc.containerInput() == ContainerInput.SWAP;
+            int cid = cc.containerId();
+            int slot = cc.slotNum();
+            int btn = cc.buttonNum();
+            long ccNowMs = PhysicsState.monotonicMs(nowNs);
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (sp.hasDisconnected()) return;
+                double hs = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
+                BlockState below = sp.getBlockStateOn();
+                boolean onIce = below.is(Blocks.ICE) || below.is(Blocks.PACKED_ICE) || below.is(Blocks.BLUE_ICE) || below.is(Blocks.FROSTED_ICE);
+                boolean movingFast = !sp.isInWater() && !sp.isInLava() && !sp.isFallFlying() && !sp.isPassenger()
+                    && sp.hurtTime == 0 && sp.onGround() && !onIce && (sp.isSprinting() || hs >= 0.14);
+                boolean isTotemItem = sp.getOffhandItem().is(Items.TOTEM_OF_UNDYING)
+                    || sp.containerMenu.getCarried().is(Items.TOTEM_OF_UNDYING);
+                float ping = st.getEffectivePingMs(sp.connection.latency());
+                float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+                String invAlert = st.getInventoryMacroDetector().onContainerClick(
+                    cid, slot, btn, quickOrSwap, movingFast, isTotemItem, ping, mspt, ccNowMs
+                );
+                if (invAlert != null) {
+                    emitPhysicsAlert(sp.getGameProfile().name(), invAlert, ping, mspt);
+                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.INVENTORY_MACRO, invAlert, ping, mspt);
+                }
+            });
         } else if (msg instanceof ServerboundUseItemOnPacket) {
             st.onBlockPlace();
         } else if (msg instanceof ServerboundUseItemPacket useItem) {
@@ -914,29 +952,95 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                 emitPhysicsAlert(sp.getGameProfile().name(), alert, pingMs, mspt);
                 recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.HONEYPOT_ESP_STARE, alert, pingMs, mspt);
             }
+            float[] idleLook = trap.maybeNextIdleLook(nowMs);
+            if (idleLook != null) {
+                byte yRot = (byte) (idleLook[0] * 256.0F / 360.0F);
+                byte xRot = (byte) (idleLook[1] * 256.0F / 360.0F);
+                sp.connection.send(new ClientboundMoveEntityPacket.Rot(trap.getEntityId(), yRot, xRot, true));
+                sendBaitHeadRotation(sp, trap.getEntityId(), yRot);
+            }
             return;
         }
         if (skipBait || !antiEsp.enabled || !trap.canSpawn(nowMs)) return;
 
-        // Try multiple randomized off-screen locations inside solid occluding blocks
-        for (int attempt = 0; attempt < 6; attempt++) {
+        // Prefer occluded air pockets (defeats isInsideWall() cheat filters), falling back to solid occlusion
+        HoneypotEspTrap.SpawnCandidate chosen = null;
+        for (int attempt = 0; attempt < 14; attempt++) {
             HoneypotEspTrap.SpawnCandidate cand = HoneypotEspTrap.randomSpawnCandidate(
                 sp.getX(), sp.getY(), sp.getZ(), sp.getYRot()
             );
-            if (!isBaitOccluded(sp, level, cand.x(), cand.y(), cand.z())) {
-                continue;
+            if (isOccludedAirPocket(sp, level, cand.x(), cand.y(), cand.z())) {
+                chosen = cand;
+                break;
             }
-            int fakeId = HoneypotEspTrap.allocateEntityIdNear(sp.getId(), id -> level.getEntity(id) != null);
-            UUID fakeUuid = UUID.randomUUID();
-            net.minecraft.world.entity.EntityType<?> fakeType = pickRandomBaitType();
-            double aimHeight = fakeType == EntityTypes.ENDERMAN ? 1.8 : (fakeType == EntityTypes.SPIDER ? 0.6 : 1.2);
-            sp.connection.send(new ClientboundAddEntityPacket(
-                fakeId, fakeUuid, cand.x(), cand.y(), cand.z(),
-                cand.pitch(), cand.yaw(), fakeType, 0, Vec3.ZERO, cand.yaw()
-            ));
-            trap.recordSpawnRandomized(fakeId, fakeUuid, cand.x(), cand.y(), cand.z(), nowMs, aimHeight);
-            break;
         }
+        if (chosen == null) {
+            for (int attempt = 0; attempt < 6; attempt++) {
+                HoneypotEspTrap.SpawnCandidate cand = HoneypotEspTrap.randomSpawnCandidate(
+                    sp.getX(), sp.getY(), sp.getZ(), sp.getYRot()
+                );
+                if (isBaitOccluded(sp, level, cand.x(), cand.y(), cand.z())) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) return;
+
+        int fakeId = HoneypotEspTrap.allocateEntityIdNear(sp.getId(), id -> level.getEntity(id) != null);
+        UUID fakeUuid = UUID.randomUUID();
+        net.minecraft.world.entity.EntityType<?> fakeType = pickRandomBaitType();
+        double aimHeight = fakeType == EntityTypes.ENDERMAN ? 1.8 : (fakeType == EntityTypes.SPIDER ? 0.6 : 1.2);
+        sp.connection.send(new ClientboundAddEntityPacket(
+            fakeId, fakeUuid, chosen.x(), chosen.y(), chosen.z(),
+            chosen.pitch(), chosen.yaw(), fakeType, 0, Vec3.ZERO, chosen.yaw()
+        ));
+        sendBaitEquipment(sp, fakeId, fakeType);
+        trap.recordSpawnRandomized(fakeId, fakeUuid, chosen.x(), chosen.y(), chosen.z(), nowMs, aimHeight);
+    }
+
+    private static void sendBaitHeadRotation(ServerPlayer sp, int entityId, byte yHeadRot) {
+        io.netty.buffer.ByteBuf raw = io.netty.buffer.Unpooled.buffer(8);
+        try {
+            net.minecraft.network.FriendlyByteBuf buf = new net.minecraft.network.FriendlyByteBuf(raw);
+            buf.writeVarInt(entityId);
+            buf.writeByte(yHeadRot);
+            ClientboundRotateHeadPacket pkt = ClientboundRotateHeadPacket.STREAM_CODEC.decode(buf);
+            sp.connection.send(pkt);
+        } catch (Throwable ignored) {
+        } finally {
+            raw.release();
+        }
+    }
+
+    private static void sendBaitEquipment(ServerPlayer sp, int entityId, net.minecraft.world.entity.EntityType<?> type) {
+        java.util.List<com.mojang.datafixers.util.Pair<EquipmentSlot, ItemStack>> eq = null;
+        if (type == EntityTypes.SKELETON) {
+            eq = java.util.List.of(com.mojang.datafixers.util.Pair.of(EquipmentSlot.MAINHAND, new ItemStack(Items.BOW)));
+        } else if (type == EntityTypes.ZOMBIE || type == EntityTypes.HUSK || type == EntityTypes.ZOMBIE_VILLAGER) {
+            int roll = java.util.concurrent.ThreadLocalRandom.current().nextInt(4);
+            if (roll == 0) {
+                eq = java.util.List.of(com.mojang.datafixers.util.Pair.of(EquipmentSlot.HEAD, new ItemStack(Items.IRON_HELMET)));
+            } else if (roll == 1) {
+                eq = java.util.List.of(com.mojang.datafixers.util.Pair.of(EquipmentSlot.MAINHAND, new ItemStack(Items.IRON_SWORD)));
+            }
+        }
+        if (eq != null) {
+            sp.connection.send(new ClientboundSetEquipmentPacket(entityId, eq));
+        }
+    }
+
+    private static boolean isOccludedAirPocket(ServerPlayer sp, ServerLevel level, double tx, double ty, double tz) {
+        BlockPos feetPos = BlockPos.containing(tx, ty + 0.2, tz);
+        BlockPos headPos = BlockPos.containing(tx, ty + 1.5, tz);
+        BlockPos floorPos = BlockPos.containing(tx, ty - 0.5, tz);
+        if (level.getBlockState(feetPos).canOcclude() || level.getBlockState(headPos).canOcclude()) {
+            return false;
+        }
+        if (!level.getBlockState(floorPos).canOcclude()) {
+            return false;
+        }
+        return isBaitOccluded(sp, level, tx, ty, tz);
     }
 
     private static net.minecraft.world.entity.EntityType<?> pickRandomBaitType() {
@@ -956,11 +1060,6 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     }
 
     private static boolean isBaitOccluded(ServerPlayer sp, ServerLevel level, double tx, double ty, double tz) {
-        BlockPos feetPos = BlockPos.containing(tx, ty + 0.2, tz);
-        BlockPos headPos = BlockPos.containing(tx, ty + 1.5, tz);
-        if (!level.getBlockState(feetPos).canOcclude() || !level.getBlockState(headPos).canOcclude()) {
-            return false;
-        }
         Vec3 vEye = sp.getEyePosition();
         Vec3 tEye = new Vec3(tx, ty + 1.6, tz);
         Vec3 tFeet = new Vec3(tx, ty + 0.3, tz);
@@ -1255,12 +1354,90 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
-        if (!physicsConfig.enabled || !physicsConfig.cancelViolations) return;
-        PlayerTelemetryState st = engine.get(event.getPlayer().getUniqueId());
-        if (st == null) return;
+        Player breaker = event.getPlayer();
         Block b = event.getBlock();
-        if (st.getPhysics().consumeCancelBreak(b.getX(), b.getY(), b.getZ(), PhysicsState.monotonicMs())) {
-            event.setCancelled(true);
+        PlayerTelemetryState st = engine.get(breaker.getUniqueId());
+        if (physicsConfig.enabled && physicsConfig.cancelViolations && st != null) {
+            if (st.getPhysics().consumeCancelBreak(b.getX(), b.getY(), b.getZ(), PhysicsState.monotonicMs())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+        // Restore any OTHER player's fake ore vein exposed by this block break
+        ServerLevel level = ((CraftWorld) b.getWorld()).getHandle();
+        restoreNeighborBaitsForAll(level, breaker.getUniqueId(), b.getX(), b.getY(), b.getZ());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockPlace(BlockPlaceEvent event) {
+        if (!event.getBlockPlaced().getType().isSolid()) return;
+        ServerPlayer sp = ((CraftPlayer) event.getPlayer()).getHandle();
+        PlayerTelemetryState st = engine.get(sp.getUUID());
+        if (st == null) return;
+        Block b = event.getBlockPlaced();
+        float ping = st.getEffectivePingMs(sp.connection.latency());
+        float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+        String scafAlert = st.getScaffoldDetector().onBlockPlace(
+            b.getX(), b.getY(), b.getZ(),
+            sp.getX(), sp.getY(), sp.getZ(),
+            sp.getXRot(), sp.isShiftKeyDown(),
+            sp.isInWater() || sp.isInLava(),
+            sp.isFallFlying() || sp.isAutoSpinAttack(),
+            sp.isPassenger(),
+            ping, mspt, PhysicsState.monotonicMs()
+        );
+        if (scafAlert != null) {
+            emitPhysicsAlert(sp.getGameProfile().name(), scafAlert, ping, mspt);
+            recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.SCAFFOLD, scafAlert, ping, mspt);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonExtend(BlockPistonExtendEvent event) {
+        ServerLevel level = ((CraftWorld) event.getBlock().getWorld()).getHandle();
+        for (Block b : event.getBlocks()) {
+            restoreNeighborBaitsForAll(level, null, b.getX(), b.getY(), b.getZ());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonRetract(BlockPistonRetractEvent event) {
+        ServerLevel level = ((CraftWorld) event.getBlock().getWorld()).getHandle();
+        for (Block b : event.getBlocks()) {
+            restoreNeighborBaitsForAll(level, null, b.getX(), b.getY(), b.getZ());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityChangeBlock(EntityChangeBlockEvent event) {
+        if (!event.getBlock().getType().isSolid() || event.getTo().isSolid()) return;
+        ServerLevel level = ((CraftWorld) event.getBlock().getWorld()).getHandle();
+        Block b = event.getBlock();
+        restoreNeighborBaitsForAll(level, null, b.getX(), b.getY(), b.getZ());
+    }
+
+    private void restoreNeighborBaitsForAll(ServerLevel level, UUID excludeId, int bx, int by, int bz) {
+        for (ServerPlayer other : level.players()) {
+            if (excludeId != null && other.getUUID().equals(excludeId)) continue;
+            PlayerTelemetryState ost = engine.get(other.getUUID());
+            if (ost == null) continue;
+            var restore = ost.getHoneypotTrap().onNeighborExposed(bx, by, bz);
+            if (!restore.isEmpty()) {
+                for (int[] rp : restore) {
+                    BlockPos restorePos = new BlockPos(rp[0], rp[1], rp[2]);
+                    other.connection.send(new ClientboundBlockUpdatePacket(restorePos, level.getBlockState(restorePos)));
+                }
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityResurrect(EntityResurrectEvent event) {
+        if (event.getEntity() instanceof Player p) {
+            PlayerTelemetryState st = engine.get(p.getUniqueId());
+            if (st != null) {
+                st.getInventoryMacroDetector().onTotemPop(PhysicsState.monotonicMs());
+            }
         }
     }
 

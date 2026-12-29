@@ -5,6 +5,8 @@
   "mixins": [
     "ServerGamePacketListenerImplMixin",
     "ServerCommonPacketListenerImplMixin",
+    "ConnectionMixin",
+    "LivingEntityMixin",
     "ServerExplosionMixin",
     "ServerPlayerVisibilityMixin",
     "ChunkMapAccessor",

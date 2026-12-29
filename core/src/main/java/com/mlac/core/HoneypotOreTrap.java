@@ -246,6 +246,18 @@ public final class HoneypotOreTrap {
         };
     }
 
+    /**
+     * Minimum natural vein block count required before injecting a fake vein so X-Rayers
+     * cannot easily dismiss unrealistic single-block diamond/iron/gold veins.
+     */
+    public static int minVeinSize(String oreFamily) {
+        return switch (oreFamily) {
+            case "emerald", "ancient_debris" -> 1;
+            case "diamond", "gold", "lapis", "redstone", "nether_gold" -> 2;
+            default -> 3;
+        };
+    }
+
     public synchronized void recordPlaced(int x, int y, int z, String oreName, long nowMs) {
         recordPlacedVein(List.of(new int[]{x, y, z}), oreName, nowMs, false, 0.0, 0.0, 0.0, 0.0);
     }
@@ -334,6 +346,35 @@ public final class HoneypotOreTrap {
 
         if (alert == null && toRestore == null) return MineReaction.NONE;
         return new MineReaction(alert, toRestore != null ? toRestore : List.of());
+    }
+
+    /**
+     * Unconditionally clears and returns any bait vein touching (Manhattan <= 1) a block broken
+     * by another player, preventing desynced/floating fake ores from being exposed.
+     */
+    public synchronized List<int[]> onNeighborExposed(int bx, int by, int bz) {
+        if (active.isEmpty()) return List.of();
+        List<int[]> toRestore = null;
+        Iterator<BaitVein> it = active.iterator();
+        while (it.hasNext()) {
+            BaitVein v = it.next();
+            boolean exposed = false;
+            for (int[] c : v.blocks) {
+                int m = Math.abs(bx - c[0]) + Math.abs(by - c[1]) + Math.abs(bz - c[2]);
+                if (m <= 1) {
+                    exposed = true;
+                    break;
+                }
+            }
+            if (exposed) {
+                it.remove();
+                if (toRestore == null) toRestore = new ArrayList<>(v.blocks.size());
+                for (int[] c : v.blocks) {
+                    toRestore.add(new int[]{c[0], c[1], c[2]});
+                }
+            }
+        }
+        return toRestore != null ? toRestore : List.of();
     }
 
     /**

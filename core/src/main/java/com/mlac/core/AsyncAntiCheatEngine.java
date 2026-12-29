@@ -72,6 +72,7 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
 
     private final AtomicLong inferencesRun = new AtomicLong();
     private final AtomicLong batchesRun = new AtomicLong();
+    private final AtomicLong batchFallbacks = new AtomicLong();
     private final AtomicLong droppedWindows = new AtomicLong();
     private final AtomicLong coalescedWindows = new AtomicLong();
     private final AtomicLong totalInferenceNanos = new AtomicLong();
@@ -206,6 +207,7 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
                         valid[i] = i < probs.length;
                     }
                 } catch (Throwable batchErr) {
+                    batchFallbacks.incrementAndGet();
                     logger.accept("Batch inference error (size=" + count + "), falling back to per-window: " + batchErr.getMessage());
                     probs = new float[count];
                     for (int i = 0; i < count; i++) {
@@ -241,20 +243,26 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
                 WindowScorer.ScoreResult res = snap.state().getScorer().update(
                     probs[i], snap.pingMs(), snap.serverMspt(), nowMs
                 );
+                boolean burstPunish = snap.state().getScorer().consumeBurstSignal();
                 boolean reemitPunish = !res.shouldPunish()
                     && snap.state().getScorer().shouldReemitForAutoBan(res.windowProb(), res.aggScore(), res.buffer(), snap.pingMs(), nowMs);
-                if (res.shouldAlert() || res.shouldPunish() || reemitPunish) {
+                boolean emitPunish = res.shouldPunish() || reemitPunish || burstPunish;
+                boolean emitAlert = res.shouldAlert() || (burstPunish && !res.shouldAlert());
+                if (emitAlert || emitPunish) {
                     String category = classifyCategory(snap.window());
+                    if (burstPunish && !res.shouldPunish() && !reemitPunish) {
+                        category = "BURST-" + category;
+                    }
                     AlertEvent ev = new AlertEvent(
                         snap.playerId(), snap.playerName(),
                         res.windowProb(), res.aggScore(), res.buffer(),
                         snap.pingMs(), snap.serverMspt(), category, nowMs
                     );
-                    if (res.shouldAlert()) {
+                    if (emitAlert) {
                         totalAlerts.incrementAndGet();
                         alertCallback.accept(ev);
                     }
-                    if (res.shouldPunish() || reemitPunish) {
+                    if (emitPunish) {
                         punishCallback.accept(ev);
                     }
                 }
@@ -482,6 +490,10 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
 
     public long batchesRun() {
         return batchesRun.get();
+    }
+
+    public long batchFallbacks() {
+        return batchFallbacks.get();
     }
 
     public double avgBatchSize() {
