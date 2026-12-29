@@ -40,8 +40,9 @@ class AutoBanUnitTest {
     }
 
     @Test
-    void mlAloneNeverBansButCorroboratedConsensusDoes(@TempDir Path tempDir) {
+    void mlAloneNeverBansInConsensusOnlyModeButCorroboratedConsensusDoes(@TempDir Path tempDir) {
         AutoBanConfig cfg = new AutoBanConfig();
+        cfg.sustainedSingleSourceEnabled = false;
         List<AutoBanEngine.BanDecision> bans = new ArrayList<>();
         AutoBanEngine engine = new AutoBanEngine(cfg, tempDir, s -> {}, bans::add);
 
@@ -51,7 +52,7 @@ class AutoBanUnitTest {
         for (int i = 0; i < 10; i++) {
             assertNull(engine.recordSignal(id, "Suspect", AutoBanEngine.SignalType.ML, "ml " + i, 50f, 15f, 100, t + i * 20_000L));
         }
-        assertTrue(bans.isEmpty(), "ML alone must never permanently ban");
+        assertTrue(bans.isEmpty(), "ML alone must never permanently ban when Tier 3 sustained escalation is disabled");
 
         // Add 2 cooldown-separated physics violations -> 50 (ML) + 50 (Physics) = 100
         assertNull(engine.recordSignal(id, "Suspect", AutoBanEngine.SignalType.PHYSICS, "fly 1", 50f, 15f, 100, t + 250_000L));
@@ -59,6 +60,82 @@ class AutoBanUnitTest {
         assertNotNull(dec);
         assertEquals("TIER2_CONSENSUS", dec.tier());
         assertEquals(1, bans.size());
+    }
+
+    @Test
+    void sustainedSingleSourceEscalatesOnlyUnderHealthyPingAndExactRepeatCount(@TempDir Path tempDir) {
+        AutoBanConfig cfg = new AutoBanConfig();
+        List<AutoBanEngine.BanDecision> bans = new ArrayList<>();
+        AutoBanEngine engine = new AutoBanEngine(cfg, tempDir, s -> {}, bans::add);
+        long t = 7_000_000L;
+
+        // 1. High-ping player (200ms > sustainedMaxPingMs=150ms) must NEVER trigger Tier 3 solo
+        UUID laggy = UUID.randomUUID();
+        for (int i = 0; i < 10; i++) {
+            assertNull(engine.recordSignal(laggy, "Laggy", AutoBanEngine.SignalType.ML, "ml " + i, 200f, 12f, 50, t + i * 20_000L));
+        }
+        assertTrue(bans.isEmpty(), "Tier 3 single-source escalation must not ban above sustainedMaxPingMs");
+
+        // 2. Low-ping cheater repeating pure ML hits 50/100 on events 1-5, then Tier 3 bans on event 6
+        UUID mlSpam = UUID.randomUUID();
+        for (int i = 0; i < 5; i++) {
+            assertNull(engine.recordSignal(mlSpam, "MlOnly", AutoBanEngine.SignalType.ML, "ml " + i, 40f, 12f, 50, t + i * 15_000L));
+        }
+        assertTrue(engine.summarizePlayer(mlSpam, t + 70_000L).contains("ml=50(s=5)"));
+        AutoBanEngine.BanDecision mlDec = engine.recordSignal(mlSpam, "MlOnly", AutoBanEngine.SignalType.ML, "ml 5", 40f, 12f, 50, t + 5 * 15_000L);
+        assertNotNull(mlDec);
+        assertEquals("TIER3_SUSTAINED_ML", mlDec.tier());
+
+        // 3. Low-ping cheater repeating pure ATTRIBUTE_SWAP macro bans on event 5
+        UUID swapSpam = UUID.randomUUID();
+        for (int i = 0; i < 4; i++) {
+            assertNull(engine.recordSignal(swapSpam, "SwapMacro", AutoBanEngine.SignalType.ATTRIBUTE_SWAP, "swap " + i, 30f, 10f, 50, t + i * 20_000L));
+        }
+        AutoBanEngine.BanDecision swapDec = engine.recordSignal(swapSpam, "SwapMacro", AutoBanEngine.SignalType.ATTRIBUTE_SWAP, "swap 4", 30f, 10f, 50, t + 4 * 20_000L);
+        assertNotNull(swapDec);
+        assertEquals("TIER3_SUSTAINED_ATTR_SWAP", swapDec.tier());
+
+        // 4. Low-ping cheater repeating pure BARITONE bans on event 5
+        UUID barSpam = UUID.randomUUID();
+        for (int i = 0; i < 4; i++) {
+            assertNull(engine.recordSignal(barSpam, "BarBot", AutoBanEngine.SignalType.BARITONE, "bar " + i, 30f, 10f, 50, t + i * 20_000L));
+        }
+        AutoBanEngine.BanDecision barDec = engine.recordSignal(barSpam, "BarBot", AutoBanEngine.SignalType.BARITONE, "bar 4", 30f, 10f, 50, t + 4 * 20_000L);
+        assertNotNull(barDec);
+        assertEquals("TIER3_SUSTAINED_BARITONE", barDec.tier());
+
+        assertEquals(3, bans.size());
+    }
+
+    @Test
+    void windowScorerReemitsSustainedHighConfidenceOnlyInAutoBanMode() {
+        ScoringConfig kickCfg = new ScoringConfig();
+        kickCfg.punishmentAction = "KICK";
+        WindowScorer kickScorer = new WindowScorer(kickCfg);
+        long t = 1_000L;
+        for (int i = 0; i < 10; i++) {
+            kickScorer.update(0.99f, 30f, 10f, t + i * 1_000L);
+        }
+        assertFalse(kickScorer.shouldReemitForAutoBan(0.99f, 0.99f, 20f, 30f, t + 30_000L), "KICK mode must never re-emit");
+
+        ScoringConfig autoCfg = new ScoringConfig();
+        autoCfg.punishmentAction = "AUTOBAN";
+        WindowScorer autoScorer = new WindowScorer(autoCfg);
+        boolean latched = false;
+        for (int i = 0; i < 10; i++) {
+            if (autoScorer.update(0.99f, 30f, 10f, t + i * 1_000L).shouldPunish()) {
+                latched = true;
+            }
+        }
+        assertTrue(latched);
+        // Too soon after initial latch -> suppressed
+        assertFalse(autoScorer.shouldReemitForAutoBan(0.99f, 0.99f, 20f, 30f, t + 11_000L));
+        // After cooldown with high confidence -> re-emits for Tier 3 escalation
+        assertTrue(autoScorer.shouldReemitForAutoBan(0.99f, 0.99f, 20f, 30f, t + 20_000L));
+        // Borderline confidence must NOT re-emit
+        assertFalse(autoScorer.shouldReemitForAutoBan(0.88f, 0.85f, 20f, 30f, t + 40_000L));
+        // High ping must NOT re-emit
+        assertFalse(autoScorer.shouldReemitForAutoBan(0.99f, 0.99f, 20f, 400f, t + 40_000L));
     }
 
     @Test

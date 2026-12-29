@@ -16,6 +16,7 @@ public final class WindowScorer {
     private float lastWindowProb = 0f;
     private float lastAggScore = 0f;
     private long lastAlertMs = 0L;
+    private long lastPunishSignalMs = 0L;
     private boolean punishLatched = false;
 
     public WindowScorer(ScoringConfig config) {
@@ -78,9 +79,34 @@ public final class WindowScorer {
 
         if (shouldPunish) {
             punishLatched = true;
+            lastPunishSignalMs = nowMs;
         }
 
         return new ScoreResult(lastWindowProb, agg, buffer, shouldAlert, shouldPunish);
+    }
+
+    /**
+     * Allows sustained high-confidence ML detections (already latched past punishBufferThreshold)
+     * to periodically re-emit to AutoBanEngine for Tier 3 escalation without altering KICK mode.
+     */
+    public synchronized boolean shouldReemitForAutoBan(float windowProb, float aggScore, float curBuffer, float pingMs, long nowMs) {
+        ScoringConfig cfg = this.config;
+        if (!punishLatched || !cfg.isPunishEnabled() || cfg.punishmentAction.equalsIgnoreCase("KICK")) {
+            return false;
+        }
+        if (pingMs > cfg.highPingMs) {
+            return false;
+        }
+        if (windowProb < Math.max(0.95f, cfg.alertWindowProb)
+            || aggScore < Math.max(0.92f, cfg.alertAggScore)
+            || curBuffer < Math.max(18.0f, cfg.punishBufferThreshold)) {
+            return false;
+        }
+        if ((nowMs - lastPunishSignalMs) < 10_000L) {
+            return false;
+        }
+        lastPunishSignalMs = nowMs;
+        return true;
     }
 
     public synchronized void setConfig(ScoringConfig newConfig) {
@@ -150,6 +176,7 @@ public final class WindowScorer {
         buffer = 0f;
         lastWindowProb = 0f;
         lastAggScore = 0f;
+        lastPunishSignalMs = 0L;
         punishLatched = false;
     }
 

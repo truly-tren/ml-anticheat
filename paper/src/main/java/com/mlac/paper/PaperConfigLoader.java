@@ -101,6 +101,11 @@ final class PaperConfigLoader {
         ab.specialistPointsPerEvent = c.getInt("auto-ban.specialist-points-per-event", ab.specialistPointsPerEvent);
         ab.specialistMaxPointsPerSource = c.getInt("auto-ban.specialist-max-points-per-source", ab.specialistMaxPointsPerSource);
         ab.specialistCooldownMs = c.getLong("auto-ban.specialist-cooldown-ms", ab.specialistCooldownMs);
+        ab.sustainedSingleSourceEnabled = c.getBoolean("auto-ban.sustained-single-source-enabled", ab.sustainedSingleSourceEnabled);
+        ab.sustainedMaxPingMs = (float) c.getDouble("auto-ban.sustained-max-ping-ms", ab.sustainedMaxPingMs);
+        ab.sustainedMlEventsRequired = c.getInt("auto-ban.sustained-ml-events-required", ab.sustainedMlEventsRequired);
+        ab.sustainedSpecialistEventsRequired = c.getInt("auto-ban.sustained-specialist-events-required", ab.sustainedSpecialistEventsRequired);
+        ab.sustainedAttrSwapEventsRequired = c.getInt("auto-ban.sustained-attr-swap-events-required", ab.sustainedAttrSwapEventsRequired);
         ab.evidenceDecayMs = c.getLong("auto-ban.evidence-decay-ms", ab.evidenceDecayMs);
         ab.waveMinDelayMs = c.getLong("auto-ban.wave-min-delay-ms", ab.waveMinDelayMs);
         ab.waveMaxDelayMs = c.getLong("auto-ban.wave-max-delay-ms", ab.waveMaxDelayMs);

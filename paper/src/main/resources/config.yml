@@ -1,4 +1,4 @@
-# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.9.9 Hybrid ML + Physics + Auto-Ban
+# ML Anti-Cheat configuration (PaperMC 26.4.1) - v1.9.10 Hybrid ML + Physics + Auto-Ban
 # Standalone ML feeds into AutoBanEngine (punishment-action: AUTOBAN).
 # Deterministic physics checks enforce real fall damage on NoFall spoofs and set back proven Fly/Speed.
 
@@ -122,6 +122,13 @@ auto-ban:
   specialist-points-per-event: 35
   specialist-max-points-per-source: 50
   specialist-cooldown-ms: 15000
+  # Tier 3: Sustained single-source escalation (prevents repeating one ML-only or specialist hack
+  # forever from staying stuck at 50/100). Strict fail-closed healthy-ping & MSPT gates apply.
+  sustained-single-source-enabled: true
+  sustained-max-ping-ms: 150.0
+  sustained-ml-events-required: 6
+  sustained-specialist-events-required: 5
+  sustained-attr-swap-events-required: 5
   # Clear stale evidence after inactivity
   evidence-decay-ms: 900000
   # Random delay window used only when mode = WAVE

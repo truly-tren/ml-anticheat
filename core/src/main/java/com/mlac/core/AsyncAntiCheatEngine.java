@@ -241,7 +241,9 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
                 WindowScorer.ScoreResult res = snap.state().getScorer().update(
                     probs[i], snap.pingMs(), snap.serverMspt(), nowMs
                 );
-                if (res.shouldAlert() || res.shouldPunish()) {
+                boolean reemitPunish = !res.shouldPunish()
+                    && snap.state().getScorer().shouldReemitForAutoBan(res.windowProb(), res.aggScore(), res.buffer(), snap.pingMs(), nowMs);
+                if (res.shouldAlert() || res.shouldPunish() || reemitPunish) {
                     String category = classifyCategory(snap.window());
                     AlertEvent ev = new AlertEvent(
                         snap.playerId(), snap.playerName(),
@@ -252,7 +254,7 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
                         totalAlerts.incrementAndGet();
                         alertCallback.accept(ev);
                     }
-                    if (res.shouldPunish()) {
+                    if (res.shouldPunish() || reemitPunish) {
                         punishCallback.accept(ev);
                     }
                 }
