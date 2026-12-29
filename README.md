@@ -64,12 +64,12 @@ From the repository root:
 # Run core unit tests (70 tests, including ONNX vs PureJava & batch parity, hardening regressions, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
 ./gradlew :core:test
 
-# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.8.jar
-# and slim Paper JAR (~604 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.8-slim.jar
+# Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.9.jar
+# and slim Paper JAR (~650 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.9-slim.jar
 ./gradlew :paper:shadowJar :paper:slimJar
 
-# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.8.jar
-# and slim Fabric JAR (~1.0 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.8-slim.jar
+# Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.9.jar
+# and slim Fabric JAR (~1.1 MB, pure-Java fallback, no ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.9-slim.jar
 ./gradlew :fabric:build
 ```
 
