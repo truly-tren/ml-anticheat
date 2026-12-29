@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Run core unit tests and build Paper + Fabric artifacts
+        run: ./gradlew :core:test :paper:shadowJar :paper:slimJar :fabric:build --no-daemon
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check trainer Python syntax and FeatureSchema parity
+        run: |
+          python3 -m py_compile trainer/common.py trainer/train.py trainer/eval_jitter.py trainer/generate_dataset.py
+          python3 -c '
+          import re, pathlib
+          csrc = pathlib.Path("trainer/common.py").read_text()
+          jsrc = pathlib.Path("core/src/main/java/com/mlac/core/FeatureSchema.java").read_text()
+          cws = int(re.search(r"^WINDOW_SIZE\s*=\s*(\d+)", csrc, re.M).group(1))
+          cnf = int(re.search(r"^NUM_FEATURES\s*=\s*(\d+)", csrc, re.M).group(1))
+          jws = int(re.search(r"WINDOW_SIZE\s*=\s*(\d+)", jsrc).group(1))
+          jnf = int(re.search(r"NUM_FEATURES\s*=\s*(\d+)", jsrc).group(1))
+          assert cws == jws, f"WINDOW_SIZE mismatch: {cws} vs {jws}"
+          assert cnf == jnf, f"NUM_FEATURES mismatch: {cnf} vs {jnf}"
+          print(f"FeatureSchema parity OK: [{jws}, {jnf}]")
+          '
