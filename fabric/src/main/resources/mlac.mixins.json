@@ -8,7 +8,13 @@
     "ServerExplosionMixin",
     "ServerPlayerVisibilityMixin",
     "ChunkMapAccessor",
-    "TrackedEntityMixin"
+    "TrackedEntityMixin",
+    "ChunkGeneratorStructureStateMixin",
+    "RandomSpreadStructurePlacementMixin",
+    "AbstractSpreadingStructurePlacementMixin",
+    "ChunkGeneratorDecorationMixin",
+    "WorldgenRandomSlimeMixin",
+    "EndSpikeFeatureMixin"
   ],
   "injectors": {
     "defaultRequire": 1

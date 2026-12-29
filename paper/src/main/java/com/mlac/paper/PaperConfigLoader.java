@@ -1,6 +1,7 @@
 package com.mlac.paper;
 
 import com.mlac.core.AntiEspState;
+import com.mlac.core.AntiSeedCrackerConfig;
 import com.mlac.core.AutoBanConfig;
 import com.mlac.core.PhysicsConfig;
 import com.mlac.core.ScoringConfig;
@@ -116,5 +117,14 @@ final class PaperConfigLoader {
         es.hideConfirmStreak = c.getInt("anti-esp.hide-confirm-streak", es.hideConfirmStreak);
         es.maxRaycastsPerUpdate = c.getInt("anti-esp.max-raycasts-per-update", es.maxRaycastsPerUpdate);
         return es;
+    }
+
+    static AntiSeedCrackerConfig loadAntiSeedCracker(FileConfiguration c) {
+        AntiSeedCrackerConfig asc = new AntiSeedCrackerConfig();
+        asc.enabled = c.getBoolean("anti-seedcracker.enabled", asc.enabled);
+        asc.randomizeFeatureSeeds = c.getBoolean("anti-seedcracker.randomize-feature-seeds", asc.randomizeFeatureSeeds);
+        asc.randomizeStructureSeeds = c.getBoolean("anti-seedcracker.randomize-structure-seeds", asc.randomizeStructureSeeds);
+        asc.randomizeSlimeChunkSeed = c.getBoolean("anti-seedcracker.randomize-slime-chunk-seed", asc.randomizeSlimeChunkSeed);
+        return asc;
     }
 }

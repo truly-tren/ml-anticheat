@@ -128,3 +128,14 @@ auto-ban:
   wave-min-delay-ms: 600000
   wave-max-delay-ms: 2700000
   ban-message: "Permanently banned by anti-cheat (verified cheating)."
+
+# Opt-in Anti-SeedCracker (DISABLED by default).
+# When enabled, ML-Anticheat automatically patches config/paper-world-defaults.yml to activate
+# Paper's native feature-seeds, structure-seeds, and slime-chunk-seed randomization (with a one-time
+# .mlac-backup file). A server restart is required after the first patch for Paper to apply them.
+# WARNING: Only protects NEWLY GENERATED chunks and permanently breaks vanilla seed parity / Chunkbase.
+anti-seedcracker:
+  enabled: false
+  randomize-feature-seeds: true
+  randomize-structure-seeds: true
+  randomize-slime-chunk-seed: true

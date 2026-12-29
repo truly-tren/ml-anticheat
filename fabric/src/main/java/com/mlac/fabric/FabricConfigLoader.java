@@ -34,4 +34,14 @@ final class FabricConfigLoader {
             return defaultSupplier.get();
         }
     }
+
+    static void save(Path dataDir, String fileName, Object value, Logger logger) {
+        Path file = dataDir.resolve(fileName);
+        try {
+            Files.createDirectories(dataDir);
+            Files.writeString(file, GSON.toJson(value), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            logger.warn("Failed to save {}: {}", fileName, e.getMessage());
+        }
+    }
 }

@@ -42,6 +42,10 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
   - Fail-closed safety gates: MSPT lag freeze + post-lag cooldown, tiered ping gate (`<= 250 ms` normal, `250–600 ms` half weight & 2× cooldown + 5s honeypot cooldown, `> 600 ms` / NaN suppressed) backed by hardened negative-ID Ping/Pong `RttTracker` (defeats selective KeepAlive spoofing and Pong withholding), grace-window gates (strictly for join/teleport/respawn/gamemode/world-change/bounce blocks — never PvP KB hits), one-shot ban latch, server-wide anomaly circuit breaker, and JSONL evidence logs at `evidence/bans.jsonl`.
 - **Distance-Gated Anti-ESP (`AntiEspState`):**
   - Players closer than `min-distance` (default 16 blocks) remain visible; distant occluded players are hidden with hysteresis and a hard per-update raycast budget.
+- **Opt-In Anti-SeedCracker (`AntiSeedCrackerConfig`, disabled by default):**
+  - **Paper:** When `anti-seedcracker.enabled: true` in `config.yml`, automatically patches `config/paper-world-defaults.yml` (with a one-time `.mlac-backup`) to enable Paper's native `feature-seeds.generate-random-seeds-for-all`, `structure-seeds.generate-random-seeds-for-all`, and a non-default `entities.spawning.slime-chunk-seed`. Logs a console warning for the first 10 starts (tracked in `antiseedcracker-warn-count`), then silences the recurring banner (still prints `RESTART REQUIRED` after modifying config).
+  - **Fabric:** Built-in opt-in mixin engine configured via `config/mlac/antiseedcracker.json` with a persistent auto-generated `secretSeed` and a precomputed immutable `RuntimeSeeds` hot-path snapshot. Independently derives seeds for placed features/decorators, structure placements & frequency checks, stronghold concentric rings, slime chunks, and main End island obsidian spikes. Logs a console warning for the first 10 starts (tracked in `antiseedcracker-warn-count`), then silences the recurring banner.
+  - Only protects **newly generated** chunks and breaks vanilla seed parity (e.g. Chunkbase).
 
 ## Requirements
 

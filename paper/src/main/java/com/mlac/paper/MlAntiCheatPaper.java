@@ -2,6 +2,7 @@ package com.mlac.paper;
 
 import com.mlac.core.AlertEvent;
 import com.mlac.core.AntiEspState;
+import com.mlac.core.AntiSeedCrackerConfig;
 import com.mlac.core.AsyncAntiCheatEngine;
 import com.mlac.core.AutoBanConfig;
 import com.mlac.core.AutoBanEngine;
@@ -10,6 +11,7 @@ import com.mlac.core.HoneypotOreTrap;
 import com.mlac.core.InferenceEngine;
 import com.mlac.core.MiningBehaviorTracker;
 import com.mlac.core.ModelLoader;
+import com.mlac.core.PaperSeedConfigPatcher;
 import com.mlac.core.PhysicsConfig;
 import com.mlac.core.PhysicsState;
 import com.mlac.core.PlayerTelemetryState;
@@ -113,6 +115,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private AutoBanConfig autoBanConfig;
     private AutoBanEngine autoBanEngine;
     private AntiEspState antiEsp;
+    private AntiSeedCrackerConfig antiSeedCrackerConfig;
     private PaperAntiEspController antiEspController;
     private org.apache.logging.log4j.core.Filter standingOnAirLogFilter;
     private int antiEspTickCounter = 0;
@@ -128,6 +131,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         this.physicsConfig = PaperConfigLoader.loadPhysics(getConfig());
         this.autoBanConfig = PaperConfigLoader.loadAutoBan(getConfig());
         this.antiEsp = PaperConfigLoader.loadAntiEsp(getConfig());
+        this.antiSeedCrackerConfig = PaperConfigLoader.loadAntiSeedCracker(getConfig());
+        applyAntiSeedCracker(true);
         this.antiEspController = new PaperAntiEspController(this);
 
         this.autoBanEngine = new AutoBanEngine(
@@ -277,7 +282,8 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                         reloadAllConfigs();
                         ctx.getSource().getSender().sendMessage(Component.text(
                             "[MLAC] Config reloaded (autoban=" + (autoBanConfig.enabled ? autoBanConfig.resolvedMode() : "OFF")
-                                + ", antiesp=" + antiEsp.enabled + ").",
+                                + ", antiesp=" + antiEsp.enabled
+                                + ", antiseedcracker=" + (antiSeedCrackerConfig != null && antiSeedCrackerConfig.enabled) + ").",
                             NamedTextColor.GREEN
                         ));
                         return Command.SINGLE_SUCCESS;
@@ -1364,5 +1370,62 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         }
         if (this.engine != null) this.engine.setConfig(this.scoringConfig);
         if (this.autoBanEngine != null) this.autoBanEngine.setConfig(this.autoBanConfig);
+        this.antiSeedCrackerConfig = PaperConfigLoader.loadAntiSeedCracker(getConfig());
+        applyAntiSeedCracker(false);
+    }
+
+    private void applyAntiSeedCracker(boolean startup) {
+        AntiSeedCrackerConfig cfg = this.antiSeedCrackerConfig;
+        if (cfg == null || !cfg.enabled) {
+            return;
+        }
+        java.nio.file.Path paperWorldDefaults = java.nio.file.Path.of("config", "paper-world-defaults.yml");
+        int warnNum = startup ? AntiSeedCrackerConfig.consumeStartupWarning(getDataFolder().toPath()) : 0;
+        PaperSeedConfigPatcher.PatchResult result = null;
+        String patchError = null;
+        try {
+            java.util.List<String> featureIds = java.util.List.of();
+            if (cfg.randomizeFeatureSeeds) {
+                featureIds = MinecraftServer.getServer()
+                    .registryAccess()
+                    .lookupOrThrow(Registries.FEATURE)
+                    .listElements()
+                    .map(h -> h.key().identifier().toString())
+                    .sorted()
+                    .toList();
+            }
+            result = PaperSeedConfigPatcher.patchFile(paperWorldDefaults, cfg, featureIds);
+        } catch (java.io.IOException e) {
+            patchError = e.getMessage();
+        }
+        boolean modified = result != null && result.modified();
+        if (warnNum <= 0 && !modified && patchError == null) {
+            return;
+        }
+
+        getLogger().warning("================================================================");
+        if (warnNum > 0) {
+            getLogger().warning("[MLAC] WARNING (" + warnNum + "/" + AntiSeedCrackerConfig.MAX_STARTUP_WARNINGS
+                + "): Anti-SeedCracker is ENABLED (Paper config mode).");
+            getLogger().warning("[MLAC] It ONLY protects newly generated chunks and breaks vanilla");
+            getLogger().warning("[MLAC] seed parity (e.g. Chunkbase). Do NOT toggle casually on an");
+            getLogger().warning("[MLAC] existing world or you may see chunk/structure mismatches.");
+            if (warnNum == AntiSeedCrackerConfig.MAX_STARTUP_WARNINGS) {
+                getLogger().warning("[MLAC] Future startup warnings will now be silenced (limit reached).");
+            }
+        }
+        if (patchError != null) {
+            getLogger().warning("[MLAC] Failed to patch " + paperWorldDefaults + ": " + patchError);
+        } else if (modified) {
+            if (result.backupCreated()) {
+                getLogger().warning("[MLAC] Backed up " + result.targetFile() + " -> " + result.backupFile());
+            }
+            getLogger().warning("[MLAC] Updated " + result.targetFile() + ": " + String.join(", ", result.changes()));
+            getLogger().warning("[MLAC] RESTART REQUIRED: Restart the server once so Paper generates");
+            getLogger().warning("[MLAC] and applies the randomized feature/structure/slime seeds.");
+        } else if (warnNum > 0) {
+            getLogger().warning("[MLAC] Verified " + paperWorldDefaults + " already has Anti-SeedCracker seeds configured.");
+        }
+        getLogger().warning("================================================================");
     }
 }

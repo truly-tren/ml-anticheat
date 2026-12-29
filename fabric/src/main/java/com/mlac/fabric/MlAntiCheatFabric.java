@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.mlac.core.AlertEvent;
 import com.mlac.core.AntiEspState;
+import com.mlac.core.AntiSeedCrackerConfig;
 import com.mlac.core.AsyncAntiCheatEngine;
 import com.mlac.core.AutoBanConfig;
 import com.mlac.core.AutoBanEngine;
@@ -81,6 +82,8 @@ public final class MlAntiCheatFabric implements ModInitializer {
     private static AutoBanConfig AUTO_BAN_CONFIG;
     private static AutoBanEngine AUTO_BAN_ENGINE;
     private static AntiEspState ANTI_ESP;
+    private static volatile AntiSeedCrackerConfig ANTI_SEED_CRACKER;
+    private static volatile AntiSeedCrackerConfig.RuntimeSeeds ANTI_SEED_CRACKER_RUNTIME;
     private static final FabricAntiEspController ANTI_ESP_CONTROLLER = new FabricAntiEspController();
     private static int ANTI_ESP_TICK_COUNTER = 0;
     private static int EVIDENCE_EVICT_COUNTER = 0;
@@ -100,6 +103,14 @@ public final class MlAntiCheatFabric implements ModInitializer {
         return ANTI_ESP;
     }
 
+    public static AntiSeedCrackerConfig getAntiSeedCrackerConfig() {
+        return ANTI_SEED_CRACKER;
+    }
+
+    public static AntiSeedCrackerConfig.RuntimeSeeds getAntiSeedCrackerRuntime() {
+        return ANTI_SEED_CRACKER_RUNTIME;
+    }
+
     public static AutoBanEngine getAutoBanEngine() {
         return AUTO_BAN_ENGINE;
     }
@@ -111,6 +122,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
         PHYSICS_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "physics.json", PhysicsConfig.class, PhysicsConfig::new, LOGGER);
         AUTO_BAN_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "autoban.json", AutoBanConfig.class, AutoBanConfig::new, LOGGER);
         ANTI_ESP = FabricConfigLoader.loadOrCreate(dataDir, "antiesp.json", AntiEspState.class, AntiEspState::new, LOGGER);
+        ANTI_SEED_CRACKER = loadAndWarnAntiSeedCracker(dataDir, true);
 
         AUTO_BAN_ENGINE = new AutoBanEngine(
             AUTO_BAN_CONFIG,
@@ -278,7 +290,8 @@ public final class MlAntiCheatFabric implements ModInitializer {
                         reloadAllConfigs(dataDir);
                         ctx.getSource().sendSuccess(() -> Component.literal(
                             "[MLAC] Config reloaded (autoban=" + (AUTO_BAN_CONFIG.enabled ? AUTO_BAN_CONFIG.resolvedMode() : "OFF")
-                                + ", antiesp=" + ANTI_ESP.enabled + ")."
+                                + ", antiesp=" + ANTI_ESP.enabled
+                                + ", antiseedcracker=" + (ANTI_SEED_CRACKER != null && ANTI_SEED_CRACKER.enabled) + ")."
                         ), false);
                         return Command.SINGLE_SUCCESS;
                     }))
@@ -806,5 +819,58 @@ public final class MlAntiCheatFabric implements ModInitializer {
         }
         if (ENGINE != null) ENGINE.setConfig(CONFIG);
         if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.setConfig(AUTO_BAN_CONFIG);
+        ANTI_SEED_CRACKER = loadAndWarnAntiSeedCracker(dataDir, false);
+    }
+
+    private static AntiSeedCrackerConfig loadAndWarnAntiSeedCracker(Path dataDir, boolean startup) {
+        AntiSeedCrackerConfig prev = ANTI_SEED_CRACKER;
+        AntiSeedCrackerConfig cfg = FabricConfigLoader.loadOrCreate(
+            dataDir,
+            "antiseedcracker.json",
+            AntiSeedCrackerConfig.class,
+            AntiSeedCrackerConfig::new,
+            LOGGER
+        );
+        if (!cfg.enabled) {
+            ANTI_SEED_CRACKER_RUNTIME = null;
+            if (!startup && prev != null && prev.enabled) {
+                LOGGER.warn("[MLAC] Anti-SeedCracker was disabled in config — restart the server for cached structure states to update.");
+            }
+            return cfg;
+        }
+        boolean generatedSecret = false;
+        if (cfg.secretSeed == 0L) {
+            cfg.secretSeed = AntiSeedCrackerConfig.generateNonZeroSecret();
+            FabricConfigLoader.save(dataDir, "antiseedcracker.json", cfg, LOGGER);
+            generatedSecret = true;
+        }
+        ANTI_SEED_CRACKER_RUNTIME = cfg.toRuntimeSeeds();
+        boolean needsRestartNotice = !startup && (prev == null || !prev.enabled || prev.secretSeed != cfg.secretSeed);
+        int warnNum = startup ? AntiSeedCrackerConfig.consumeStartupWarning(dataDir) : 0;
+        if (warnNum <= 0 && !generatedSecret && !needsRestartNotice) {
+            return cfg;
+        }
+        LOGGER.warn("================================================================");
+        if (warnNum > 0) {
+            LOGGER.warn("[MLAC] WARNING ({}/{}): Built-in Anti-SeedCracker engine is ENABLED.",
+                warnNum, AntiSeedCrackerConfig.MAX_STARTUP_WARNINGS);
+            LOGGER.warn("[MLAC] Active modules: features={}, structures={}, slime={}, endSpikes={}",
+                cfg.randomizeFeatureSeeds, cfg.randomizeStructureSeeds, cfg.randomizeSlimeChunkSeed, cfg.randomizeEndSpikes);
+            LOGGER.warn("[MLAC] It ONLY protects newly generated chunks and breaks vanilla");
+            LOGGER.warn("[MLAC] seed parity (e.g. Chunkbase). Do NOT delete or change");
+            LOGGER.warn("[MLAC] secretSeed in config/mlac/antiseedcracker.json on a live world.");
+            if (warnNum == AntiSeedCrackerConfig.MAX_STARTUP_WARNINGS) {
+                LOGGER.warn("[MLAC] Future startup warnings will now be silenced (limit reached).");
+            }
+        }
+        if (generatedSecret) {
+            LOGGER.warn("[MLAC] Generated and persisted a new secretSeed in config/mlac/antiseedcracker.json.");
+        }
+        if (needsRestartNotice) {
+            LOGGER.warn("[MLAC] RESTART REQUIRED: Restart the server so stronghold rings and");
+            LOGGER.warn("[MLAC] chunk-generator caches pick up the updated Anti-SeedCracker config.");
+        }
+        LOGGER.warn("================================================================");
+        return cfg;
     }
 }
