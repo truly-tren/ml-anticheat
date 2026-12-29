@@ -69,7 +69,7 @@ From the repository root:
 ./gradlew :core:test
 
 # Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.10.jar
-# and slim Paper JAR (~646 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.10-slim.jar
+# and slim Paper JAR (~661 KB, pure-Java fallback, no ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.10-slim.jar
 ./gradlew :paper:shadowJar :paper:slimJar
 
 # Build full Fabric mod JAR (~56 MB, bundles ONNX Runtime) -> fabric/build/libs/ml-anticheat-fabric-1.9.10.jar
@@ -86,7 +86,7 @@ Requires permission `mlac.admin` (op by default on Paper) or gamemaster permissi
 | Command | Description |
 | --- | --- |
 | `/mlac alerts` | Toggle in-game anti-cheat alerts for yourself (console always receives alerts). |
-| `/mlac status` | Show inference backend, tracked players, total inferences, batch count/average size, coalesced/dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
+| `/mlac status` | Show inference backend, tracked players, total inferences, batch count/average size/fallback errors, coalesced/dropped windows, alerts, recorded windows, average inference time, queue depth, and auto-ban stats. |
 | `/mlac pardon <player\|uuid>` | Unban directly from `banned-players.json` (by exact UUID or case-insensitive name, avoiding offline/hybrid UUID mismatches) and clear all anti-cheat state/evidence. |
 | `/mlac clear <player\|uuid>` | Unconditionally clear all anti-cheat state, pending wave bans, and persisted evidence for a player. |
 | `/mlac profile <player\|uuid>` | Show a player's live ping, ML window/score/buffer, active bait traps, and auto-ban evidence summary. |
@@ -144,7 +144,9 @@ Legacy 34- and 38-feature live windows are padded to 41 features automatically b
 - Live recordings still come mainly from **2 legit humans** (`trulyn`, `MakarsBeast`) and **1 cheat player** (`trulyn`) across 4 cheat types; broad public-server deployment needs more diverse players and cheat clients.
 - Mild ping correlation on `live_cheat_velocity` (`91.7%` at `3ms` vs `80.0%` at `190ms`) because live Velocity cheat recordings are currently low-ping only.
 - Under synthetic `extreme_spike` latency bursts, `blink_lag_abuse` drops to `0%` (since extreme TCP stalls mimic blink packets).
-- Both Paper `26.4.1` (build 93) and Fabric `26.4.1` (loader 0.20.1) are live smoke-tested (`ChunkBaitInjector`, `RttTracker`, `VELOCITY`, `ServerExplosionMixin`, coalescing queue, relog evidence retention, paired bot combat/NoSlow, and opt-in `Anti-SeedCracker`); live tests against real multi-player human PvP & third-party cheat clients remain ongoing for v2.
+- Anti-ESP hides distant occluded players (and newly generated chunks with opt-in `anti-seedcracker`), not chests/tile entities or already-generated structures.
+- Injected fake ore veins use multi-block random neighbor walks rather than exact vanilla blob generation or seed-correlated worldgen.
+- Paper `26.4.1` (build 93) is live smoke-tested on `v1.9.10` (`backend=onnxruntime-batched`, `fallbacks=0`, `autoban=BAN`, clean reload & shutdown). Fabric `26.4.1` (loader 0.20.1) was live smoke-tested on prior builds; live boot verification of `v1.9.10`'s new `ConnectionMixin` / `LivingEntityMixin` and real multi-player PvP/cheat-client testing remain ongoing.
 
 ## License
 
