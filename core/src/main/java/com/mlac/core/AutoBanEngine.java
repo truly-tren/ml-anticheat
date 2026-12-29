@@ -4,8 +4,10 @@ import com.google.gson.Gson;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -79,6 +81,7 @@ public final class AutoBanEngine {
     ) {}
 
     private static final int MAX_EVIDENCE_HISTORY = 24;
+    private static final int MAX_CACHED_PLAYERS = 10_000;
     private static final String EVIDENCE_FILE = "bans.jsonl";
     private static final String PENDING_WAVES_FILE = "pending_waves.jsonl";
 
@@ -164,6 +167,19 @@ public final class AutoBanEngine {
         int consensusScore() {
             return physicsPoints + mlPoints + baritonePoints + xrayPoints + espStarePoints + attrSwapPoints;
         }
+
+        boolean isEmpty() {
+            return !bannedLatched
+                && espAttackHalfUnits == 0
+                && oreHitHalfUnits == 0
+                && physicsPoints == 0
+                && mlPoints == 0
+                && baritonePoints == 0
+                && xrayPoints == 0
+                && espStarePoints == 0
+                && attrSwapPoints == 0
+                && history.isEmpty();
+        }
     }
 
     public AutoBanEngine(
@@ -203,25 +219,79 @@ public final class AutoBanEngine {
     }
 
     public void removePlayer(UUID playerId) {
-        if (playerId != null) {
-            players.remove(playerId);
+        if (playerId == null) return;
+        long nowMs = System.currentTimeMillis();
+        long decayMs = config.evidenceDecayMs;
+        PlayerEvidence pe = players.get(playerId);
+        if (pe != null) {
+            synchronized (pe) {
+                pe.decayIfStale(nowMs, decayMs);
+                if (pe.isEmpty()) {
+                    players.remove(playerId, pe);
+                }
+            }
+        }
+        evictStaleIfOverCapacity(nowMs, decayMs);
+    }
+
+    public void evictStaleEvidence(long nowMs) {
+        long decayMs = config.evidenceDecayMs;
+        for (var entry : players.entrySet()) {
+            PlayerEvidence pe = entry.getValue();
+            synchronized (pe) {
+                pe.decayIfStale(nowMs, decayMs);
+                if (pe.isEmpty()) {
+                    players.remove(entry.getKey(), pe);
+                }
+            }
+        }
+    }
+
+    private void evictStaleIfOverCapacity(long nowMs, long decayMs) {
+        if (players.size() <= MAX_CACHED_PLAYERS) return;
+        for (var entry : players.entrySet()) {
+            PlayerEvidence pe = entry.getValue();
+            synchronized (pe) {
+                pe.decayIfStale(nowMs, decayMs);
+                if (pe.isEmpty()) {
+                    players.remove(entry.getKey(), pe);
+                }
+            }
+        }
+        // If still above cap (e.g., bot flood), evict oldest non-latched entries
+        while (players.size() > MAX_CACHED_PLAYERS) {
+            UUID oldestId = null;
+            PlayerEvidence oldestPe = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (var entry : players.entrySet()) {
+                PlayerEvidence pe = entry.getValue();
+                synchronized (pe) {
+                    if (!pe.bannedLatched && pe.lastActivityMs < oldestTs) {
+                        oldestTs = pe.lastActivityMs;
+                        oldestId = entry.getKey();
+                        oldestPe = pe;
+                    }
+                }
+            }
+            if (oldestId == null) break;
+            players.remove(oldestId, oldestPe);
         }
     }
 
     /**
      * Called when a player joins the server.
-     * - Always clears any stale in-memory player evidence so sessions start cleanly.
      * - If the player was previously permanently banned (and therefore has now been unbanned),
-     *   also clears any pending wave bans, circuit-breaker marks, and persisted evidence records.
-     * - If the player was only queued in WAVE mode (never banned yet), keeps their pending wave ban
-     *   so they cannot dodge a scheduled wave simply by relogging.
+     *   clears all in-memory state, pending wave bans, circuit-breaker marks, and persisted evidence.
+     * - Otherwise retains non-stale accumulated evidence (within {@code evidenceDecayMs}) so
+     *   cheaters cannot wipe honeypot hits or consensus points simply by relogging.
+     * - Keeps one-shot ban latch if a WAVE ban is still queued awaiting execution.
      *
      * @return true if the player was previously banned and has now been fully cleared
      */
     public boolean onPlayerJoin(UUID playerId, String playerName) {
         if (playerId == null) return false;
-        players.remove(playerId);
         if (knownBannedIds.remove(playerId)) {
+            players.remove(playerId);
             removePendingAndBreakerMarks(playerId);
             purgeEvidenceRecords(playerId);
             logger.accept(
@@ -229,6 +299,16 @@ public final class AutoBanEngine {
                     + (playerName != null ? playerName : playerId) + " (" + playerId + ")."
             );
             return true;
+        }
+        long nowMs = System.currentTimeMillis();
+        PlayerEvidence existing = players.get(playerId);
+        if (existing != null) {
+            synchronized (existing) {
+                existing.decayIfStale(nowMs, config.evidenceDecayMs);
+                if (existing.isEmpty()) {
+                    players.remove(playerId, existing);
+                }
+            }
         }
         // Keep one-shot ban latch if this player still has a queued WAVE ban awaiting execution
         for (BanDecision bd : pendingWaveBans) {
@@ -643,8 +723,9 @@ public final class AutoBanEngine {
                     return;
                 }
                 Files.createDirectories(dir);
+                Path tmp = dir.resolve(PENDING_WAVES_FILE + ".tmp");
                 try (BufferedWriter bw = Files.newBufferedWriter(
-                    file, StandardCharsets.UTF_8,
+                    tmp, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING
                 )) {
                     for (BanDecision bd : pendingWaveBans) {
@@ -652,6 +733,7 @@ public final class AutoBanEngine {
                         bw.newLine();
                     }
                 }
+                atomicReplace(tmp, file);
             } catch (IOException e) {
                 logger.accept("[MLAC] Failed to persist pending wave bans: " + e.getMessage());
             }
@@ -660,7 +742,8 @@ public final class AutoBanEngine {
 
     private boolean purgeEvidenceRecords(UUID playerId) {
         if (dataDir == null || playerId == null) return false;
-        Path file = dataDir.resolve("evidence").resolve(EVIDENCE_FILE);
+        Path dir = dataDir.resolve("evidence");
+        Path file = dir.resolve(EVIDENCE_FILE);
         if (!Files.isRegularFile(file)) return false;
         String target = playerId.toString();
         synchronized (evidenceLock) {
@@ -685,8 +768,9 @@ public final class AutoBanEngine {
                     }
                 }
                 if (removedAny) {
+                    Path tmp = dir.resolve(EVIDENCE_FILE + ".tmp");
                     try (BufferedWriter bw = Files.newBufferedWriter(
-                        file, StandardCharsets.UTF_8,
+                        tmp, StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING
                     )) {
                         for (String line : kept) {
@@ -694,12 +778,21 @@ public final class AutoBanEngine {
                             bw.newLine();
                         }
                     }
+                    atomicReplace(tmp, file);
                 }
                 return removedAny;
             } catch (IOException e) {
                 logger.accept("[MLAC] Failed to purge evidence for " + playerId + ": " + e.getMessage());
                 return false;
             }
+        }
+    }
+
+    private static void atomicReplace(Path tmp, Path target) throws IOException {
+        try {
+            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

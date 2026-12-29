@@ -75,10 +75,10 @@ public abstract class ServerCommonPacketListenerImplMixin {
         } else if (packet instanceof ClientboundSetEntityMotionPacket mot && mot.id() == sp.getId()) {
             PlayerTelemetryState st = engine.get(sp.getUUID());
             if (st != null) {
-                if (st.getPhysics().consumeSkipExpectedVelocity(System.currentTimeMillis())) {
+                Vec3 m = mot.movement();
+                if (st.getPhysics().consumeSkipExpectedVelocity(m.x, m.y, m.z, com.mlac.core.PhysicsState.monotonicMs())) {
                     return;
                 }
-                Vec3 m = mot.movement();
                 st.getPhysics().recordExpectedVelocity(MlAntiCheatFabric.getPhysicsConfig(), m.x, m.y, m.z, st.getEffectivePingMs(sp.connection.latency()));
                 if (m.y >= 0.72 || m.lengthSqr() >= 1.5) {
                     st.onVelocityLaunch(32, 20, 120);

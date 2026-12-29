@@ -65,6 +65,9 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     private final ThreadPoolExecutor recordExecutor;
 
     private final Object recordLock = new Object();
+    private final Map<String, BufferedWriter> activeRecordWriters = new HashMap<>();
+    private final Map<String, Integer> pendingFlushCounts = new HashMap<>();
+    private boolean recordDirCreated = false;
     private final Gson gson = new Gson();
 
     private final AtomicLong inferencesRun = new AtomicLong();
@@ -294,7 +297,15 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
     }
 
     public void setConfig(ScoringConfig config) {
+        if (config == null) return;
+        ScoringConfig prev = this.config;
+        if (prev != null && (prev.inferenceThreads != config.inferenceThreads || prev.queueCapacity != config.queueCapacity)) {
+            logger.accept("[MLAC] inference-threads / queue-capacity changes require a server restart to take effect.");
+        }
         this.config = config;
+        for (PlayerTelemetryState st : players.values()) {
+            st.getScorer().setConfig(config);
+        }
     }
 
     /**
@@ -353,9 +364,6 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
 
     private void writeRecordedWindow(String label, String playerName, String playerId, String sessionId, float pingMs, float serverMspt, float[] window) {
         try {
-            Path dir = dataDir.resolve("recordings");
-            Files.createDirectories(dir);
-            Path file = dir.resolve(label + ".jsonl");
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("label", label.equalsIgnoreCase("cheat") ? 1 : 0);
             row.put("player", playerName);
@@ -369,17 +377,65 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
             row.put("window", window);
             String line = gson.toJson(row);
             synchronized (recordLock) {
-                try (BufferedWriter bw = Files.newBufferedWriter(
-                    file, StandardCharsets.UTF_8,
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND
-                )) {
-                    bw.write(line);
-                    bw.newLine();
+                if (!recordDirCreated) {
+                    Files.createDirectories(dataDir.resolve("recordings"));
+                    recordDirCreated = true;
+                }
+                BufferedWriter bw = activeRecordWriters.get(label);
+                if (bw == null) {
+                    Path file = dataDir.resolve("recordings").resolve(label + ".jsonl");
+                    bw = Files.newBufferedWriter(
+                        file, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND
+                    );
+                    activeRecordWriters.put(label, bw);
+                }
+                bw.write(line);
+                bw.newLine();
+                int unflushed = pendingFlushCounts.getOrDefault(label, 0) + 1;
+                if (unflushed >= 8) {
+                    bw.flush();
+                    pendingFlushCounts.put(label, 0);
+                } else {
+                    pendingFlushCounts.put(label, unflushed);
                 }
             }
             recordedWindows.incrementAndGet();
         } catch (IOException e) {
+            synchronized (recordLock) {
+                BufferedWriter bad = activeRecordWriters.remove(label);
+                pendingFlushCounts.remove(label);
+                if (bad != null) {
+                    try { bad.close(); } catch (IOException ignored) {}
+                }
+            }
             logger.accept("Failed to write recorded window: " + e.getMessage());
+        }
+    }
+
+    public void flushRecordWriters() {
+        recordExecutor.execute(() -> {
+            synchronized (recordLock) {
+                for (var entry : activeRecordWriters.entrySet()) {
+                    try {
+                        entry.getValue().flush();
+                        pendingFlushCounts.put(entry.getKey(), 0);
+                    } catch (IOException ignored) {}
+                }
+            }
+        });
+    }
+
+    private void closeRecordWriters() {
+        synchronized (recordLock) {
+            for (BufferedWriter bw : activeRecordWriters.values()) {
+                try {
+                    bw.flush();
+                    bw.close();
+                } catch (IOException ignored) {}
+            }
+            activeRecordWriters.clear();
+            pendingFlushCounts.clear();
         }
     }
 
@@ -484,6 +540,7 @@ public final class AsyncAntiCheatEngine implements AutoCloseable {
             recordExecutor.shutdownNow();
             Thread.currentThread().interrupt();
         }
+        closeRecordWriters();
         inferenceEngine.close();
     }
 

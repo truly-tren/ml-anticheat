@@ -8,6 +8,9 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import net.minecraft.core.Direction;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
@@ -28,6 +31,8 @@ import net.minecraft.world.level.chunk.PalettedContainerFactory;
  * produces ZERO visual pop-in even at full X-Ray render distance.
  */
 public final class ChunkBaitInjector {
+    private static final Logger LOGGER = LoggerFactory.getLogger("MLAntiCheat");
+    private static final AtomicLong FAILURE_COUNT = new AtomicLong();
     private static final Field BUFFER_FIELD;
     private static final Field HEIGHTMAPS_FIELD;
     private static final Field BLOCK_ENTITIES_FIELD;
@@ -50,7 +55,8 @@ public final class ChunkBaitInjector {
             ctor = ClientboundLevelChunkPacketData.class.getDeclaredConstructor(Map.class, byte[].class, List.class);
             ctor.setAccessible(true);
             ok = true;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            LOGGER.warn("[MLAC] ChunkBaitInjector disabled — reflection lookup failed: {}: {}", t.getClass().getSimpleName(), t.getMessage());
             ok = false;
         }
         BUFFER_FIELD = buf;
@@ -222,7 +228,11 @@ public final class ChunkBaitInjector {
             trap.recordPlacedVein(worldVein, oreName, nowMs, true, sp.getX(), sp.getZ(), fwdX, fwdZ);
             trap.markChunkSeeded(chunkX, chunkZ);
             return new ClientboundLevelChunkWithLightPacket(chunkX, chunkZ, newData, pkt.lightData());
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            long n = FAILURE_COUNT.incrementAndGet();
+            if (n == 1L || (n % 1000L) == 0L) {
+                LOGGER.warn("[MLAC] ChunkBaitInjector failed ({}x): {}: {}", n, t.getClass().getSimpleName(), t.getMessage());
+            }
             return pkt;
         } finally {
             if (inWrap != null) inWrap.release();

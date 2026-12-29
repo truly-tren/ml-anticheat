@@ -17,9 +17,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_score
 import onnxruntime as ort
-
-WINDOW_SIZE = 64
-NUM_FEATURES = 38
+from common import NUM_FEATURES, PURGE_GAP, WINDOW_SIZE, blocked_temporal_split, unique_live_players
 
 
 class BehaviorConvGRU(nn.Module):
@@ -121,80 +119,7 @@ def main() -> None:
 
     rng = np.random.default_rng(args.seed)
 
-    # 1) Synthetic profiles: independent random windows, stratified random split per profile.
-    # 2) Live recordings: BLOCKED TEMPORAL SPLIT per session/run with a purge gap so overlapping
-    #    sliding windows NEVER appear across train, val, and test.
-    PURGE_GAP = 7  # >= 64 ticks / 10-tick stride (guarantees zero shared ticks across boundaries)
-    train_idx, val_idx, test_idx = [], [], []
-    purged_count = 0
-
-    for prof in sorted(set(str(p) for p in meta)):
-        prof_idx = np.where(meta == prof)[0]
-        live_in_prof = prof_idx[is_live[prof_idx]]
-        synth_in_prof = prof_idx[~is_live[prof_idx]]
-
-        if len(synth_in_prof) > 0:
-            rng.shuffle(synth_in_prof)
-            nt = int(len(synth_in_prof) * 0.70)
-            nv = int(len(synth_in_prof) * 0.15)
-            train_idx.append(synth_in_prof[:nt])
-            val_idx.append(synth_in_prof[nt:nt + nv])
-            test_idx.append(synth_in_prof[nt + nv:])
-
-        if len(live_in_prof) > 0:
-            # Group contiguous recording runs by group ID, preserving chronological order inside each run
-            prof_groups = sorted(set(str(g) for g in groups[live_in_prof]))
-            if len(prof_groups) >= 5:
-                # Enough independent sessions/runs: split whole sessions so no run spans two splits
-                rng.shuffle(prof_groups)
-                nt_g = max(1, int(round(len(prof_groups) * 0.65)))
-                nv_g = max(1, int(round(len(prof_groups) * 0.15)))
-                train_g = set(prof_groups[:nt_g])
-                val_g = set(prof_groups[nt_g:nt_g + nv_g])
-                test_g = set(prof_groups[nt_g + nv_g:])
-                if not test_g and len(val_g) > 1:
-                    test_g.add(val_g.pop())
-                for g in prof_groups:
-                    g_idx = live_in_prof[groups[live_in_prof] == g]
-                    if g in train_g:
-                        train_idx.append(g_idx)
-                    elif g in val_g:
-                        val_idx.append(g_idx)
-                    else:
-                        test_idx.append(g_idx)
-            else:
-                # Fewer sessions/runs: split chronologically inside each run with a purge gap at boundaries
-                for g in prof_groups:
-                    g_idx = live_in_prof[groups[live_in_prof] == g]
-                    order = np.argsort(seqs[g_idx])
-                    g_idx = g_idx[order]
-                    m = len(g_idx)
-                    if m < (PURGE_GAP * 2 + 12):
-                        # Too short to safely carve val/test with purge gaps: keep whole run in train
-                        train_idx.append(g_idx)
-                        continue
-                    tr_end = int(m * 0.60)
-                    va_start = tr_end + PURGE_GAP
-                    va_end = va_start + max(4, int(m * 0.15))
-                    te_start = va_end + PURGE_GAP
-                    if te_start >= m:
-                        # Fall back to train + purged test if run is medium-sized
-                        te_start = tr_end + PURGE_GAP
-                        if te_start < m:
-                            train_idx.append(g_idx[:tr_end])
-                            test_idx.append(g_idx[te_start:])
-                            purged_count += te_start - tr_end
-                        else:
-                            train_idx.append(g_idx)
-                    else:
-                        train_idx.append(g_idx[:tr_end])
-                        val_idx.append(g_idx[va_start:va_end])
-                        test_idx.append(g_idx[te_start:])
-                        purged_count += (va_start - tr_end) + (te_start - va_end)
-
-    train_idx = np.concatenate(train_idx) if train_idx else np.array([], dtype=int)
-    val_idx = np.concatenate(val_idx) if val_idx else np.array([], dtype=int)
-    test_idx = np.concatenate(test_idx) if test_idx else np.array([], dtype=int)
+    train_idx, val_idx, test_idx, purged_count = blocked_temporal_split(data, seed=args.seed, purge_gap=PURGE_GAP)
 
     # Sanity check: ensure zero identical live windows cross train/val/test boundaries
     def _overlap_pairs(idx_a: np.ndarray, idx_b: np.ndarray) -> int:
@@ -328,7 +253,9 @@ def main() -> None:
         _print_eval_block("Held-Out Test Set (Synthetic Only)", test_y[~is_live_test], test_probs[~is_live_test])
     if is_live_test.any():
         _print_eval_block("Held-Out Test Set (Live Only - Purged Time Blocks)", test_y[is_live_test], test_probs[is_live_test])
-        print("  NOTE: Current live_recordings/ comes mainly from 1 player (trulyn) + test bots.")
+        legit_players = unique_live_players(groups, is_live, y, 0)
+        cheat_players = unique_live_players(groups, is_live, y, 1)
+        print(f"  NOTE: Live recordings cover {len(legit_players)} legit source(s) {legit_players} and {len(cheat_players)} cheat source(s) {cheat_players}.")
         print("        Real production confidence requires recording many distinct legit players & real cheat clients.")
 
     print("\n=== Per-Profile Breakdown (thr=0.85) ===")

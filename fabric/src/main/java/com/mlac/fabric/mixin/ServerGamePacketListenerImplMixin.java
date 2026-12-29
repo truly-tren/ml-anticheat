@@ -99,7 +99,7 @@ public abstract class ServerGamePacketListenerImplMixin {
             float boxDist = TargetMath.distanceToBox(eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
             float ping = st.getEffectivePingMs(player.connection.latency());
             float mspt = player.level().getServer().getCurrentSmoothedTickTime();
-            long atkNowMs = System.currentTimeMillis();
+            long atkNowMs = com.mlac.core.PhysicsState.monotonicMs();
             float allowedReach = mlac$allowedBaseReach(player);
             String reachAlert = st.getPhysics().checkReach(MlAntiCheatFabric.getPhysicsConfig(), boxDist, ping, mspt, atkNowMs, allowedReach);
             if (reachAlert != null) {
@@ -188,7 +188,7 @@ public abstract class ServerGamePacketListenerImplMixin {
                     st.getLastBreakExpectedTicks(),
                     ping,
                     mspt,
-                    System.currentTimeMillis()
+                    com.mlac.core.PhysicsState.monotonicMs()
                 );
                 if (brkAlert != null) {
                     MlAntiCheatFabric.emitPhysicsAlert(player.getGameProfile().name(), brkAlert, ping, mspt);
@@ -202,8 +202,9 @@ public abstract class ServerGamePacketListenerImplMixin {
             }
         } else if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
             st.onAbortBreak();
+            st.getPhysics().clearPendingCancelBreak();
         } else if (action == ServerboundPlayerActionPacket.Action.STAB) {
-            long stabNowMs = System.currentTimeMillis();
+            long stabNowMs = com.mlac.core.PhysicsState.monotonicMs();
             st.onAttack(0f, 0f);
             if (mlac$hasLungeSpear(player) || st.recentlyHeldLungeSpear(stabNowMs, 400L)) {
                 st.markLungeSpearHeld(stabNowMs);
@@ -242,7 +243,7 @@ public abstract class ServerGamePacketListenerImplMixin {
         st.onSlotSwitch();
         int slot = packet.getSlot();
         if (slot >= 0 && slot < 9 && mlac$isLungeSpear(player.getInventory().getItem(slot), player.level())) {
-            st.markLungeSpearHeld(System.currentTimeMillis());
+            st.markLungeSpearHeld(com.mlac.core.PhysicsState.monotonicMs());
         }
         long swapNowNs = System.nanoTime();
         st.getRttTracker().onClientPacket(swapNowNs);

@@ -14,65 +14,17 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 from sklearn.metrics import precision_score, recall_score, roc_auc_score
-
-WINDOW_SIZE = 64
-F_DX, F_DY, F_DZ, F_HSPEED, F_VACCEL = 0, 1, 2, 3, 4
-F_PING, F_MSPT, F_PKT_INT, F_PKTS_TICK = 30, 31, 32, 33
+from common import (
+    F_DX, F_DY, F_DZ, F_HSPEED, F_MSPT, F_PING, F_PKT_INT, F_PKTS_TICK, F_VACCEL,
+    WINDOW_SIZE,
+    blocked_temporal_split,
+)
 
 
 def get_held_out_test_idx(data: np.lib.npyio.NpzFile, seed: int = 42) -> np.ndarray:
-    """Reproduce train.py's exact train/val/test split to isolate held-out test rows."""
-    y = data["y"].astype(np.float32)
-    meta = data["meta"]
-    is_live = data["is_live"].astype(bool) if "is_live" in data.files else np.zeros(len(y), dtype=bool)
-    groups = data["groups"] if "groups" in data.files else np.array([f"fallback::{meta[i]}::{i}" for i in range(len(y))])
-    seqs = data["seq"].astype(np.int32) if "seq" in data.files else np.zeros(len(y), dtype=np.int32)
-
-    rng = np.random.default_rng(seed)
-    PURGE_GAP = 7
-    test_idx = []
-
-    for prof in sorted(set(str(p) for p in meta)):
-        prof_idx = np.where(meta == prof)[0]
-        live_in_prof = prof_idx[is_live[prof_idx]]
-        synth_in_prof = prof_idx[~is_live[prof_idx]]
-
-        if len(synth_in_prof) > 0:
-            rng.shuffle(synth_in_prof)
-            nt = int(len(synth_in_prof) * 0.70)
-            nv = int(len(synth_in_prof) * 0.15)
-            test_idx.append(synth_in_prof[nt + nv:])
-
-        if len(live_in_prof) > 0:
-            prof_groups = sorted(set(str(g) for g in groups[live_in_prof]))
-            if len(prof_groups) >= 5:
-                rng.shuffle(prof_groups)
-                nt_g = max(1, int(round(len(prof_groups) * 0.65)))
-                nv_g = max(1, int(round(len(prof_groups) * 0.15)))
-                test_g = set(prof_groups[nt_g + nv_g:])
-                if not test_g and len(prof_groups) > nt_g + 1:
-                    test_g.add(prof_groups[-1])
-                for g in prof_groups:
-                    if g in test_g:
-                        test_idx.append(live_in_prof[groups[live_in_prof] == g])
-            else:
-                for g in prof_groups:
-                    g_idx = live_in_prof[groups[live_in_prof] == g]
-                    order = np.argsort(seqs[g_idx])
-                    g_idx = g_idx[order]
-                    m = len(g_idx)
-                    if m < (PURGE_GAP * 2 + 12):
-                        continue
-                    tr_end = int(m * 0.60)
-                    va_start = tr_end + PURGE_GAP
-                    va_end = va_start + max(4, int(m * 0.15))
-                    te_start = va_end + PURGE_GAP
-                    if te_start >= m:
-                        te_start = tr_end + PURGE_GAP
-                    if te_start < m:
-                        test_idx.append(g_idx[te_start:])
-
-    return np.concatenate(test_idx) if test_idx else np.array([], dtype=int)
+    """Reproduce train.py's exact train/val/test split via trainer/common.py."""
+    _, _, test_idx, _ = blocked_temporal_split(data, seed=seed)
+    return test_idx
 
 
 def recompute_kinematics(w: np.ndarray) -> None:

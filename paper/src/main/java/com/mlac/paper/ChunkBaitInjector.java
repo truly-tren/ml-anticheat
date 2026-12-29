@@ -1,6 +1,7 @@
 package com.mlac.paper;
 
 import com.mlac.core.HoneypotOreTrap;
+import com.mlac.core.PlayerTelemetryState;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.lang.reflect.Constructor;
@@ -8,13 +9,12 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Logger;
 import net.minecraft.core.Direction;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.PalettedContainer;
@@ -28,6 +28,8 @@ import net.minecraft.world.level.chunk.PalettedContainerFactory;
  * Netty threads and produces ZERO visual pop-in even at full X-Ray render distance.
  */
 final class ChunkBaitInjector {
+    private static final Logger LOGGER = Logger.getLogger("MLAntiCheat");
+    private static final AtomicLong FAILURE_COUNT = new AtomicLong();
     private static final Field BUFFER_FIELD;
     private static final Field HEIGHTMAPS_FIELD;
     private static final Field BLOCK_ENTITIES_FIELD;
@@ -50,7 +52,8 @@ final class ChunkBaitInjector {
             ctor = ClientboundLevelChunkPacketData.class.getDeclaredConstructor(Map.class, byte[].class, List.class);
             ctor.setAccessible(true);
             ok = true;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            LOGGER.warning("[MLAC] ChunkBaitInjector disabled — reflection lookup failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             ok = false;
         }
         BUFFER_FIELD = buf;
@@ -64,24 +67,25 @@ final class ChunkBaitInjector {
 
     static ClientboundLevelChunkWithLightPacket maybeInject(
         ClientboundLevelChunkWithLightPacket pkt,
-        ServerPlayer sp,
+        PlayerTelemetryState.NettySnapshot snap,
+        java.util.UUID playerId,
         HoneypotOreTrap trap,
         long nowMs
     ) {
-        if (!AVAILABLE || pkt == null || sp == null || trap == null) return pkt;
-        ServerLevel level = sp.level();
-        boolean isNether = level.dimension() == Level.NETHER;
-        if (!isNether && level.dimension() != Level.OVERWORLD) return pkt;
+        if (!AVAILABLE || pkt == null || snap == null || trap == null) return pkt;
+        if (!(snap.chunkContainerFactory() instanceof PalettedContainerFactory factory)) return pkt;
+        boolean isNether = snap.isNether();
+        if (!isNether && !snap.isOverworld()) return pkt;
 
-        double py = sp.getY();
+        double py = snap.y();
         if (isNether ? py > 115.0 : py > 80.0) return pkt;
 
         int chunkX = pkt.x();
         int chunkZ = pkt.z();
-        if (!trap.canInjectChunk(chunkX, chunkZ, sp.getX(), py, sp.getZ())) return pkt;
+        if (!trap.canInjectChunk(chunkX, chunkZ, snap.x(), py, snap.z())) return pkt;
 
-        int minY = level.getMinY();
-        int sectionCount = level.getSectionsCount();
+        int minY = snap.minY();
+        int sectionCount = snap.sectionCount();
         int targetMinY = isNether ? 8 : Math.max(minY + 4, -58);
         int targetMaxY = isNether ? 108 : 54;
 
@@ -89,7 +93,7 @@ final class ChunkBaitInjector {
         int maxSecIdx = Math.min(sectionCount - 1, (targetMaxY - minY) >> 4);
         if (minSecIdx > maxSecIdx) return pkt;
 
-        long seed = nowMs ^ (((long) chunkX * 341873128712L) ^ ((long) chunkZ * 132897987541L)) ^ sp.getUUID().getMostSignificantBits();
+        long seed = nowMs ^ (((long) chunkX * 341873128712L) ^ ((long) chunkZ * 132897987541L)) ^ playerId.getMostSignificantBits();
         int targetSecIdx = minSecIdx + (int) Math.floorMod(seed, (maxSecIdx - minSecIdx + 1));
 
         ByteBuf inWrap = null;
@@ -99,7 +103,6 @@ final class ChunkBaitInjector {
             byte[] raw = (byte[]) BUFFER_FIELD.get(origData);
             if (raw == null || raw.length < 64) return pkt;
 
-            PalettedContainerFactory factory = level.palettedContainerFactory();
             inWrap = Unpooled.wrappedBuffer(raw);
             FriendlyByteBuf in = new FriendlyByteBuf(inWrap);
 
@@ -217,13 +220,17 @@ final class ChunkBaitInjector {
             List<?> blockEntities = (List<?>) BLOCK_ENTITIES_FIELD.get(origData);
 
             ClientboundLevelChunkPacketData newData = DATA_CTOR.newInstance(heightmaps, newRaw, blockEntities);
-            double yawRad = Math.toRadians(sp.getYRot());
+            double yawRad = Math.toRadians(snap.yaw());
             double fwdX = -Math.sin(yawRad);
             double fwdZ = Math.cos(yawRad);
-            trap.recordPlacedVein(worldVein, oreName, nowMs, true, sp.getX(), sp.getZ(), fwdX, fwdZ);
+            trap.recordPlacedVein(worldVein, oreName, nowMs, true, snap.x(), snap.z(), fwdX, fwdZ);
             trap.markChunkSeeded(chunkX, chunkZ);
             return new ClientboundLevelChunkWithLightPacket(chunkX, chunkZ, newData, pkt.lightData());
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            long n = FAILURE_COUNT.incrementAndGet();
+            if (n == 1L || (n % 1000L) == 0L) {
+                LOGGER.warning("[MLAC] ChunkBaitInjector failed (" + n + "x): " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
             return pkt;
         } finally {
             if (inWrap != null) inWrap.release();

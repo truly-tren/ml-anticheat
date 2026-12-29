@@ -20,7 +20,8 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
     private final int fcHidden;
 
     private final float[] mean;
-    private final float[] std;
+    private final float[] invStd;
+    private final ThreadLocal<Scratch> scratch;
 
     // Conv1: [C, inputDim, 5]
     private final float[] c1w, c1b;
@@ -46,7 +47,12 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
         this.c2k = root.get("conv2_kernel").getAsInt();
 
         this.mean = toFloatArray(root.getAsJsonArray("mean"));
-        this.std = toFloatArray(root.getAsJsonArray("std"));
+        float[] std = toFloatArray(root.getAsJsonArray("std"));
+        this.invStd = new float[std.length];
+        for (int i = 0; i < std.length; i++) {
+            this.invStd[i] = 1.0f / Math.max(1e-5f, std[i]);
+        }
+        this.scratch = ThreadLocal.withInitial(() -> new Scratch(windowSize, inputDim, convChannels, gruHidden, fcHidden));
         this.c1w = toFloatArray(root.getAsJsonArray("conv1_w"));
         this.c1b = toFloatArray(root.getAsJsonArray("conv1_b"));
         this.c2w = toFloatArray(root.getAsJsonArray("conv2_w"));
@@ -61,6 +67,27 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
         this.fc2b = toFloatArray(root.getAsJsonArray("fc2_b"));
     }
 
+    private static final class Scratch {
+        final float[] x0, x1, x2;
+        final float[] h, hNew, rGate, zGate, nPre;
+        final float[] meanPool, maxPool, pooled, fc1;
+
+        Scratch(int T, int F, int C, int H, int D) {
+            this.x0 = new float[F * T];
+            this.x1 = new float[C * T];
+            this.x2 = new float[C * T];
+            this.h = new float[H];
+            this.hNew = new float[H];
+            this.rGate = new float[H];
+            this.zGate = new float[H];
+            this.nPre = new float[H];
+            this.meanPool = new float[H];
+            this.maxPool = new float[H];
+            this.pooled = new float[2 * H];
+            this.fc1 = new float[D];
+        }
+    }
+
     @Override
     public float predict(float[] window) {
         int T = windowSize;
@@ -69,29 +96,34 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
         int H = gruHidden;
         int D = fcHidden;
 
+        Scratch sc = scratch.get();
+
         // Normalized [F, T]
-        float[] x0 = new float[F * T];
+        float[] x0 = sc.x0;
         for (int t = 0; t < T; t++) {
             int row = t * F;
             for (int f = 0; f < F; f++) {
-                float v = (window[row + f] - mean[f]) / Math.max(1e-5f, std[f]);
+                float v = (window[row + f] - mean[f]) * invStd[f];
                 x0[f * T + t] = FeatureSchema.clamp(v, -10f, 10f);
             }
         }
 
         // Conv1 + GELU -> [C, T]
-        float[] x1 = conv1dGelu(x0, F, C, T, c1w, c1b, c1k);
+        conv1dGelu(x0, sc.x1, F, C, T, c1w, c1b, c1k);
         // Conv2 + GELU -> [C, T]
-        float[] x2 = conv1dGelu(x1, C, C, T, c2w, c2b, c2k);
+        conv1dGelu(sc.x1, sc.x2, C, C, T, c2w, c2b, c2k);
+        float[] x2 = sc.x2;
 
         // GRU over t=0..T-1 + Mean/Max pooling
-        float[] h = new float[H];
-        float[] hNew = new float[H];
-        float[] rGate = new float[H];
-        float[] zGate = new float[H];
-        float[] nPre = new float[H];
-        float[] meanPool = new float[H];
-        float[] maxPool = new float[H];
+        float[] h = sc.h;
+        float[] hNew = sc.hNew;
+        float[] rGate = sc.rGate;
+        float[] zGate = sc.zGate;
+        float[] nPre = sc.nPre;
+        float[] meanPool = sc.meanPool;
+        float[] maxPool = sc.maxPool;
+        java.util.Arrays.fill(h, 0f);
+        java.util.Arrays.fill(meanPool, 0f);
         java.util.Arrays.fill(maxPool, Float.NEGATIVE_INFINITY);
 
         for (int t = 0; t < T; t++) {
@@ -127,14 +159,14 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
         }
 
         float invT = 1f / T;
-        float[] pooled = new float[2 * H];
+        float[] pooled = sc.pooled;
         for (int i = 0; i < H; i++) {
             pooled[i] = meanPool[i] * invT;
             pooled[H + i] = maxPool[i];
         }
 
         // FC1 + GELU
-        float[] fc1 = new float[D];
+        float[] fc1 = sc.fc1;
         int inDim = 2 * H;
         for (int o = 0; o < D; o++) {
             float s = fc1b[o];
@@ -153,9 +185,8 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
         return FeatureSchema.clamp(sigmoid(logit), 0f, 1f);
     }
 
-    private static float[] conv1dGelu(float[] in, int inCh, int outCh, int T, float[] w, float[] b, int k) {
+    private static void conv1dGelu(float[] in, float[] out, int inCh, int outCh, int T, float[] w, float[] b, int k) {
         int pad = k / 2;
-        float[] out = new float[outCh * T];
         for (int oc = 0; oc < outCh; oc++) {
             float bias = b[oc];
             int ocW = oc * inCh * k;
@@ -175,7 +206,6 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
                 out[outRow + t] = gelu(s);
             }
         }
-        return out;
     }
 
     private static float gelu(float x) {
@@ -206,5 +236,10 @@ public final class PureJavaInferenceEngine implements InferenceEngine {
     @Override
     public String backendName() {
         return "pure-java-fallback";
+    }
+
+    @Override
+    public void close() {
+        scratch.remove();
     }
 }

@@ -1,3 +1,9 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
 plugins {
     java
     id("net.fabricmc.fabric-loom") version "1.19-SNAPSHOT"
@@ -59,13 +65,36 @@ val slimJar = tasks.register<Jar>("slimJar") {
         exclude("fabric.mod.json")
     }
     val modJsonSrc = tasks.jar.get().archiveFile
-    from(zipTree(modJsonSrc).matching { include("fabric.mod.json") }) {
-        filter { line ->
-            // Strip nested onnxruntime entry from Fabric jar-in-jar metadata
-            line.replace(Regex(",\\s*\\{\"file\":\"META-INF/jars/onnxruntime-[^\"]+\\.jar\"}"), "")
-                .replace(Regex("\\{\"file\":\"META-INF/jars/onnxruntime-[^\"]+\\.jar\"},\\s*"), "")
-                .replace(Regex("\"jars\":\\[\\{\"file\":\"META-INF/jars/onnxruntime-[^\"]+\\.jar\"}],?"), "")
+    from(zipTree(modJsonSrc).matching { include("fabric.mod.json") })
+    doLast {
+        val outJar = archiveFile.get().asFile
+        val tmpJar = File(outJar.parentFile, "${outJar.name}.tmp")
+        val parser = JsonSlurper()
+        ZipFile(outJar).use { zf ->
+            ZipOutputStream(tmpJar.outputStream()).use { zos ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    zos.putNextEntry(ZipEntry(entry.name))
+                    if (entry.name == "fabric.mod.json") {
+                        @Suppress("UNCHECKED_CAST")
+                        val parsed = parser.parseText(zf.getInputStream(entry).bufferedReader().readText()) as MutableMap<String, Any?>
+                        @Suppress("UNCHECKED_CAST")
+                        val jars = parsed["jars"] as? MutableList<Map<String, Any?>>
+                        if (jars != null) {
+                            jars.removeAll { (it["file"] as? String)?.startsWith("META-INF/jars/onnxruntime-") == true }
+                            if (jars.isEmpty()) parsed.remove("jars")
+                        }
+                        zos.write(JsonOutput.prettyPrint(JsonOutput.toJson(parsed)).toByteArray(Charsets.UTF_8))
+                    } else {
+                        zf.getInputStream(entry).copyTo(zos)
+                    }
+                    zos.closeEntry()
+                }
+            }
         }
+        tmpJar.copyTo(outJar, overwrite = true)
+        tmpJar.delete()
     }
 }
 

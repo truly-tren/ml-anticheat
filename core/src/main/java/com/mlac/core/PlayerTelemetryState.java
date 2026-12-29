@@ -74,6 +74,25 @@ public final class PlayerTelemetryState {
     private boolean leftGroundDuringLaunch = false;
     private long lastLungeSpearMs = -1_000_000L;
 
+    /**
+     * Immutable per-player snapshot refreshed once per server tick on the main thread
+     * so Netty I/O threads never read non-thread-safe ServerPlayer/ServerLevel fields.
+     */
+    public record NettySnapshot(
+        int entityId,
+        double x, double y, double z,
+        float yaw,
+        float pingMs,
+        float serverMspt,
+        boolean isNether,
+        boolean isOverworld,
+        int minY,
+        int sectionCount,
+        Object chunkContainerFactory
+    ) {}
+
+    private volatile NettySnapshot nettySnapshot = null;
+
     // Scorer, deterministic physics, RTT tracker, and specialist trackers (v1.5)
     private final WindowScorer scorer;
     private final RttTracker rttTracker = new RttTracker();
@@ -120,7 +139,7 @@ public final class PlayerTelemetryState {
         }
         lastMovePacketNs = nowNs;
         movePacketsThisTick++;
-        physics.recordMovePacketTime(System.currentTimeMillis());
+        physics.recordMovePacketTime(PhysicsState.monotonicMs(nowNs));
 
         if (hasPos) {
             pendingX = x;
@@ -562,5 +581,13 @@ public final class PlayerTelemetryState {
 
     public float getEffectivePingMs(float keepAliveLatencyMs) {
         return rttTracker.effectivePingMs(keepAliveLatencyMs, System.nanoTime());
+    }
+
+    public NettySnapshot getNettySnapshot() {
+        return nettySnapshot;
+    }
+
+    public void updateNettySnapshot(NettySnapshot snap) {
+        this.nettySnapshot = snap;
     }
 }

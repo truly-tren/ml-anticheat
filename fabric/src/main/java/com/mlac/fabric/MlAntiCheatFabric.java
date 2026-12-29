@@ -82,6 +82,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
     private static AutoBanEngine AUTO_BAN_ENGINE;
     private static AntiEspState ANTI_ESP;
     private static int ANTI_ESP_TICK_COUNTER = 0;
+    private static int EVIDENCE_EVICT_COUNTER = 0;
     private static MinecraftServer SERVER;
     private static final Set<UUID> ALERT_SUBSCRIBERS = ConcurrentHashMap.newKeySet();
     private static final Set<UUID> EXEMPT_GAMEMODE_PLAYERS = ConcurrentHashMap.newKeySet();
@@ -141,7 +142,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer sp = handler.player;
             UUID id = sp.getUUID();
-            // Guarantee a completely clean slate on join (and purge persisted evidence if unbanned)
+            // Retain non-stale AutoBan evidence across relogs (wipes only on unban/pardon/clear/decay)
             if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.onPlayerJoin(id, sp.getGameProfile().name());
             if (ANTI_ESP != null) ANTI_ESP.removePlayer(id);
             ENGINE.remove(id);
@@ -355,6 +356,10 @@ public final class MlAntiCheatFabric implements ModInitializer {
         if (AUTO_BAN_ENGINE != null) {
             AUTO_BAN_ENGINE.observeServerMspt(mspt, tickNowMs);
             AUTO_BAN_ENGINE.pollDueWaveBans(tickNowMs);
+            if (++EVIDENCE_EVICT_COUNTER >= 1200) {
+                EVIDENCE_EVICT_COUNTER = 0;
+                AUTO_BAN_ENGINE.evictStaleEvidence(tickNowMs);
+            }
         }
         int stride = CONFIG.inferenceStride;
 
@@ -397,14 +402,15 @@ public final class MlAntiCheatFabric implements ModInitializer {
                 sp.connection.send(new ClientboundPingPacket(st.getRttTracker().recordPingSent(tickNowNs)));
             }
             float pingMs = st.getEffectivePingMs(sp.connection.latency());
+            long monoNowMs = PhysicsState.monotonicMs(tickNowNs);
 
             if (hasLungeSpear(sp)) {
-                st.markLungeSpearHeld(tickNowMs);
+                st.markLungeSpearHeld(monoNowMs);
             }
 
             if (inSpecialBlock || onBounceOrSticky) {
                 st.getPhysics().grantGrace(18);
-                if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(sp.getUUID(), 1_500L, System.currentTimeMillis());
+                if (AUTO_BAN_ENGINE != null) AUTO_BAN_ENGINE.grantPlayerGrace(sp.getUUID(), 1_500L, tickNowMs);
             }
 
             // Deterministic server-verified ground check (defeats NoFall & catches Fly/Hover immediately)
@@ -412,7 +418,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
             AABB groundProbe = sp.getBoundingBox().inflate(0.25, 0.0, 0.25).move(0.0, -0.55, 0.0);
             boolean serverGround = !level.noCollision(sp, groundProbe);
             boolean clientGround = st.getLastClientOnGround();
-            long nowMs = System.currentTimeMillis();
+            long nowMs = monoNowMs;
 
             // MC 26.4.1 authoritative impulse state (Wind Burst, Wind Charge, Spear Lunge, Mace smash)
             boolean serverImpulse = sp.isIgnoringFallDamageFromCurrentImpulse() || sp.isInPostImpulseGraceTime();
@@ -500,7 +506,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
                     double rvx = st.getPhysics().getLastVelReapplyX();
                     double rvy = st.getPhysics().getLastVelReapplyY();
                     double rvz = st.getPhysics().getLastVelReapplyZ();
-                    st.getPhysics().markSkipNextExpectedVelocity(nowMs);
+                    st.getPhysics().markSkipExpectedVelocity(rvx, rvy, rvz, nowMs);
                     sp.setDeltaMovement(rvx, rvy, rvz);
                     sp.connection.send(new ClientboundSetEntityMotionPacket(sp.getId(), new Vec3(rvx, rvy, rvz)));
                     if (PHYSICS_CONFIG.enableSetback && !ceilingBlocked && !wallBlocked) {
@@ -598,12 +604,17 @@ public final class MlAntiCheatFabric implements ModInitializer {
             int vcx = (int) Math.floor(viewer.getX() / cellSize);
             int vcz = (int) Math.floor(viewer.getZ() / cellSize);
 
+            boolean completedViewer = true;
             for (int dx = -cellRadius; dx <= cellRadius && rayBudget > 0; dx++) {
                 for (int dz = -cellRadius; dz <= cellRadius && rayBudget > 0; dz++) {
                     long ckey = (((long) (vcx + dx)) << 32) | ((vcz + dz) & 0xFFFFFFFFL);
                     var bucket = worldGrid.get(ckey);
                     if (bucket == null) continue;
                     for (ServerPlayer target : bucket) {
+                        if (rayBudget <= 0) {
+                            completedViewer = false;
+                            break;
+                        }
                         if (viewer == target) continue;
                         double distSq = viewer.distanceToSqr(target);
                         boolean occluded = false;
@@ -626,7 +637,11 @@ public final class MlAntiCheatFabric implements ModInitializer {
                     }
                 }
             }
-            ESP_VIEWER_CURSOR = (vi + 1) % n;
+            if (completedViewer) {
+                ESP_VIEWER_CURSOR = (vi + 1) % n;
+            } else {
+                ESP_VIEWER_CURSOR = vi;
+            }
         }
     }
 
@@ -759,6 +774,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
         PlayerTelemetryState st = ENGINE.getOrCreate(target.getUUID(), target.getGameProfile().name());
         if (mode.equals("stop") || mode.equals("off")) {
             st.setRecordLabel(null);
+            ENGINE.flushRecordWriters();
             src.sendSuccess(() -> Component.literal("[MLAC] Stopped recording " + target.getName().getString() + "."), false);
         } else if (mode.equals("legit") || mode.equals("cheat")) {
             st.setRecordLabel(mode);

@@ -20,6 +20,7 @@ public final class PhysicsState {
     private volatile double lastDy = 0.0;
     private volatile double lastHorizSpeed = 0.0;
     private double prevDy = 0.0;
+    private boolean prevHurtActive = false;
 
     // NoFall state
     private double trackedFallDist = 0.0;
@@ -32,6 +33,9 @@ public final class PhysicsState {
     private int ascendStreak = 0;
     private int elytraHoverStreak = 0;
     private int elytraClimbStreak = 0;
+    private int elytraEnergyTicks = 0;
+    private double elytraEnergyDySum = 0.0;
+    private int elytraEnergyUpTicks = 0;
     private volatile int elytraFireworkGraceTicks = 0;
     private long lastFlyAlertMs = -1_000_000L;
 
@@ -39,7 +43,8 @@ public final class PhysicsState {
     private int speedStreak = 0;
     private long lastSpeedAlertMs = -1_000_000L;
 
-    // Packet timer window (last 40 move packet timestamps in ms)
+    // Packet timer window (last 40 move packet timestamps in ms; guarded by timerLock for Netty/main-thread safety)
+    private final Object timerLock = new Object();
     private final long[] pktTimesMs = new long[40];
     private int pktHead = 0;
     private int pktCount = 0;
@@ -84,6 +89,27 @@ public final class PhysicsState {
     private boolean lastVelocityViolated = false;
     private double lastVelReapplyX = 0.0, lastVelReapplyY = 0.0, lastVelReapplyZ = 0.0;
     private long skipVelRecordUntilMs = 0L;
+    private static final int SKIP_RING_SIZE = 4;
+    private final double[] skipVecX = new double[SKIP_RING_SIZE];
+    private final double[] skipVecY = new double[SKIP_RING_SIZE];
+    private final double[] skipVecZ = new double[SKIP_RING_SIZE];
+    private final long[] skipVecUntilMs = new long[SKIP_RING_SIZE];
+    private int skipVecCursor = 0;
+    private int teleportAllowance = 0;
+
+    private static final long NANO_ORIGIN = System.nanoTime();
+
+    public static long monotonicMs() {
+        return (System.nanoTime() - NANO_ORIGIN) / 1_000_000L;
+    }
+
+    public static long monotonicMs(long nowNs) {
+        return (nowNs - NANO_ORIGIN) / 1_000_000L;
+    }
+
+    public static long monotonicMsFromStart() {
+        return Math.max(0L, (System.nanoTime() - NANO_ORIGIN) / 1_000_000L);
+    }
 
     public void reset(double x, double y, double z, int grace) {
         this.lastX = x;
@@ -101,6 +127,7 @@ public final class PhysicsState {
         this.lastDy = 0.0;
         this.lastHorizSpeed = 0.0;
         this.prevDy = 0.0;
+        this.prevHurtActive = false;
         this.trackedFallDist = 0.0;
         this.noFallSpoofTicks = 0;
         this.airTicks = 0;
@@ -108,11 +135,16 @@ public final class PhysicsState {
         this.ascendStreak = 0;
         this.elytraHoverStreak = 0;
         this.elytraClimbStreak = 0;
+        this.elytraEnergyTicks = 0;
+        this.elytraEnergyDySum = 0.0;
+        this.elytraEnergyUpTicks = 0;
         this.elytraFireworkGraceTicks = 0;
         this.lastElytraViolated = false;
         this.speedStreak = 0;
-        this.pktHead = 0;
-        this.pktCount = 0;
+        synchronized (timerLock) {
+            this.pktHead = 0;
+            this.pktCount = 0;
+        }
         this.timerStreak = 0;
         this.lastReachViolated = false;
         this.hitboxStreak = 0;
@@ -125,6 +157,7 @@ public final class PhysicsState {
         this.lastFastBreakViolated = false;
         this.pendingCancelAttackEntityId = -1;
         this.hasPendingCancelBreak = false;
+        this.teleportAllowance = 2;
         synchronized (this) {
             this.pendingVel = false;
             this.velocityStreak = 0;
@@ -134,6 +167,9 @@ public final class PhysicsState {
             this.lastVelReapplyY = 0.0;
             this.lastVelReapplyZ = 0.0;
             this.skipVelRecordUntilMs = 0L;
+            for (int i = 0; i < SKIP_RING_SIZE; i++) {
+                this.skipVecUntilMs[i] = 0L;
+            }
         }
     }
 
@@ -164,11 +200,14 @@ public final class PhysicsState {
         this.elytraFireworkGraceTicks = Math.max(this.elytraFireworkGraceTicks, ticks);
         this.elytraHoverStreak = 0;
         this.elytraClimbStreak = 0;
+        this.elytraEnergyTicks = 0;
+        this.elytraEnergyDySum = 0.0;
+        this.elytraEnergyUpTicks = 0;
     }
 
     /**
-     * Deterministic ElytraFly check (catches Control/Vanilla/Creative-style Elytra hover
-     * and zero-acceleration constant climbs that bypass hardExempt).
+     * Deterministic ElytraFly check (catches Control/Vanilla/Creative-style Elytra hover,
+     * bobbing hover, and zero-acceleration constant climbs that bypass hardExempt).
      * Never fires during firework rocket boosts, Riptide spin attacks, water, vehicles, or lag.
      */
     public String checkElytraFly(
@@ -193,11 +232,17 @@ public final class PhysicsState {
             || graceTicks > 0 || knockbackGraceTicks > 0 || serverMspt > cfg.maxMsptGrace) {
             elytraHoverStreak = 0;
             elytraClimbStreak = 0;
+            elytraEnergyTicks = 0;
+            elytraEnergyDySum = 0.0;
+            elytraEnergyUpTicks = 0;
             return null;
         }
         if (elytraFireworkGraceTicks > 0) {
             elytraHoverStreak = 0;
             elytraClimbStreak = 0;
+            elytraEnergyTicks = 0;
+            elytraEnergyDySum = 0.0;
+            elytraEnergyUpTicks = 0;
             return null;
         }
         // Vanilla Elytra gravity changes dy every single tick; sustained |dy| < 0.015 is impossible without hover hacks.
@@ -212,12 +257,36 @@ public final class PhysicsState {
             elytraHoverStreak = Math.max(0, elytraHoverStreak - 2);
             elytraClimbStreak = Math.max(0, elytraClimbStreak - 2);
         }
-        if (elytraHoverStreak >= 14 || elytraClimbStreak >= 16) {
+
+        // Bobbing-resistant energy window: catches +/-0.02 sinusoidal hovering/climbing without fireworks
+        if (Math.abs(lastDy) <= 0.08 && lastDy >= -0.06) {
+            elytraEnergyTicks++;
+            elytraEnergyDySum += lastDy;
+            if (lastDy >= -0.005) {
+                elytraEnergyUpTicks++;
+            }
+        } else if (lastDy < -0.10) {
+            elytraEnergyTicks = Math.max(0, elytraEnergyTicks - 3);
+            elytraEnergyDySum = Math.min(0.0, elytraEnergyDySum * 0.5);
+            elytraEnergyUpTicks = Math.max(0, elytraEnergyUpTicks - 3);
+        } else {
+            elytraEnergyTicks = Math.max(0, elytraEnergyTicks - 1);
+            elytraEnergyDySum *= 0.85;
+            elytraEnergyUpTicks = Math.max(0, elytraEnergyUpTicks - 1);
+        }
+
+        boolean bobHover = elytraEnergyTicks >= 24 && elytraEnergyUpTicks >= 12 && elytraEnergyDySum >= -0.12;
+        if (elytraHoverStreak >= 14 || elytraClimbStreak >= 16 || bobHover) {
             lastElytraViolated = true;
-            String reason = elytraHoverStreak >= 14 ? "elytra-hover" : "elytra-climb";
-            int streak = elytraHoverStreak >= 14 ? elytraHoverStreak : elytraClimbStreak;
+            String reason = elytraHoverStreak >= 14 ? "elytra-hover"
+                : (elytraClimbStreak >= 16 ? "elytra-climb" : "elytra-bob-hover");
+            int streak = elytraHoverStreak >= 14 ? elytraHoverStreak
+                : (elytraClimbStreak >= 16 ? elytraClimbStreak : elytraEnergyTicks);
             elytraHoverStreak = 0;
             elytraClimbStreak = 0;
+            elytraEnergyTicks = 0;
+            elytraEnergyDySum = 0.0;
+            elytraEnergyUpTicks = 0;
             if ((nowMs - lastFlyAlertMs) >= cfg.alertCooldownMs) {
                 lastFlyAlertMs = nowMs;
                 return "FLY (" + reason + ", streak=" + streak + "t, dy=" + round2(lastDy) + ")";
@@ -269,9 +338,15 @@ public final class PhysicsState {
     }
 
     public void recordMovePacketTime(long nowMs) {
-        pktTimesMs[pktHead] = nowMs;
-        pktHead = (pktHead + 1) % pktTimesMs.length;
-        if (pktCount < pktTimesMs.length) pktCount++;
+        synchronized (timerLock) {
+            pktTimesMs[pktHead] = nowMs;
+            pktHead = (pktHead + 1) % pktTimesMs.length;
+            if (pktCount < pktTimesMs.length) pktCount++;
+        }
+    }
+
+    public void notifyServerTeleport() {
+        this.teleportAllowance = 2;
     }
 
     public CheckAction tick(
@@ -312,11 +387,14 @@ public final class PhysicsState {
         this.lastDy = dy;
         this.lastHorizSpeed = horizSpeed;
 
-        if (hurtActive) {
-            knockbackGraceTicks = 18;
+        // Only trigger knockback grace on the rising edge of hurtActive so periodic damage
+        // (fire, cactus, poison, wither, drown) cannot grant indefinite Fly/NoFall immunity.
+        if (hurtActive && !prevHurtActive) {
+            knockbackGraceTicks = Math.max(knockbackGraceTicks, 18);
         } else if (knockbackGraceTicks > 0) {
             knockbackGraceTicks--;
         }
+        prevHurtActive = hurtActive;
 
         boolean hardExempt = inLiquid || onClimbable || isGliding || isVehicle
             || allowFlight || hasLevitation || hasSlowFalling;
@@ -354,13 +432,22 @@ public final class PhysicsState {
             return CheckAction.NONE;
         }
 
-        // Ignore huge single-tick jumps (likely unhandled teleport)
+        // Ignore huge single-tick jumps ONLY when accompanied by a server teleport/grace;
+        // otherwise keep trackedFallDist so >6 b/t blink/vclip cannot wipe NoFall state.
         if (horizSpeed > 6.0 || Math.abs(dy) > 6.0) {
-            trackedFallDist = 0.0;
-            airTicks = 0;
-            hoverStreak = 0;
-            ascendStreak = 0;
+            if (teleportAllowance > 0) {
+                teleportAllowance--;
+                trackedFallDist = 0.0;
+                airTicks = 0;
+                hoverStreak = 0;
+                ascendStreak = 0;
+            } else if (dy < 0.0) {
+                trackedFallDist += -dy;
+            }
             return CheckAction.NONE;
+        }
+        if (teleportAllowance > 0) {
+            teleportAllowance--;
         }
 
         String alert = null;
@@ -451,25 +538,34 @@ public final class PhysicsState {
         }
 
         // === 4. Packet Timer check ===
-        if (cfg.timerEnabled && pingMs < 350f && pktCount >= 32) {
-            int oldestIdx = (pktHead - pktCount + pktTimesMs.length) % pktTimesMs.length;
-            long elapsedMs = nowMs - pktTimesMs[oldestIdx];
-            if (elapsedMs >= 700L && elapsedMs <= 6000L) {
-                double pps = (pktCount - 1) * 1000.0 / elapsedMs;
-                if (pps > cfg.maxMovePacketsPerSec) {
-                    timerStreak++;
-                    if (timerStreak >= 6) {
-                        doSetback = doSetback || (cfg.cancelViolations && cfg.enableSetback && hasSafePos);
-                        if (nowMs - lastTimerAlertMs >= cfg.alertCooldownMs) {
-                            lastTimerAlertMs = nowMs;
-                            if (alert == null) {
-                                alert = "TIMER (" + round1(pps) + " pkt/s)";
+        if (cfg.timerEnabled && pingMs < 350f) {
+            int localCount;
+            long oldestMs;
+            synchronized (timerLock) {
+                localCount = pktCount;
+                oldestMs = localCount >= 32
+                    ? pktTimesMs[(pktHead - localCount + pktTimesMs.length) % pktTimesMs.length]
+                    : 0L;
+            }
+            if (localCount >= 32) {
+                long elapsedMs = nowMs - oldestMs;
+                if (elapsedMs >= 700L && elapsedMs <= 6000L) {
+                    double pps = (localCount - 1) * 1000.0 / elapsedMs;
+                    if (pps > cfg.maxMovePacketsPerSec) {
+                        timerStreak++;
+                        if (timerStreak >= 6) {
+                            doSetback = doSetback || (cfg.cancelViolations && cfg.enableSetback && hasSafePos);
+                            if (nowMs - lastTimerAlertMs >= cfg.alertCooldownMs) {
+                                lastTimerAlertMs = nowMs;
+                                if (alert == null) {
+                                    alert = "TIMER (" + round1(pps) + " pkt/s)";
+                                }
                             }
+                            timerStreak = 0;
                         }
-                        timerStreak = 0;
+                    } else {
+                        timerStreak = Math.max(0, timerStreak - 1);
                     }
-                } else {
-                    timerStreak = Math.max(0, timerStreak - 1);
                 }
             }
         }
@@ -706,6 +802,37 @@ public final class PhysicsState {
         return false;
     }
 
+    /**
+     * Records an exact self-sent velocity vector so async Netty outbound hooks skip ONLY
+     * our own re-applied knockback packet without swallowing unrelated knockback packets.
+     */
+    public synchronized void markSkipExpectedVelocity(double vx, double vy, double vz, long nowMs) {
+        this.skipVecX[skipVecCursor] = vx;
+        this.skipVecY[skipVecCursor] = vy;
+        this.skipVecZ[skipVecCursor] = vz;
+        this.skipVecUntilMs[skipVecCursor] = nowMs + 1_000L;
+        this.skipVecCursor = (skipVecCursor + 1) % SKIP_RING_SIZE;
+        this.pendingVel = false;
+    }
+
+    public synchronized boolean consumeSkipExpectedVelocity(double vx, double vy, double vz, long nowMs) {
+        for (int i = 0; i < SKIP_RING_SIZE; i++) {
+            long until = skipVecUntilMs[i];
+            if (until > 0L && nowMs <= until
+                && Math.abs(vx - skipVecX[i]) < 1e-3
+                && Math.abs(vy - skipVecY[i]) < 1e-3
+                && Math.abs(vz - skipVecZ[i]) < 1e-3) {
+                skipVecUntilMs[i] = 0L;
+                return true;
+            }
+        }
+        if (skipVelRecordUntilMs > 0L && nowMs <= skipVelRecordUntilMs) {
+            skipVelRecordUntilMs = 0L;
+            return true;
+        }
+        return false;
+    }
+
     public synchronized boolean wasLastVelocityViolated() {
         return lastVelocityViolated;
     }
@@ -874,12 +1001,16 @@ public final class PhysicsState {
         return false;
     }
 
+    public synchronized void clearPendingCancelBreak() {
+        this.hasPendingCancelBreak = false;
+    }
+
     public synchronized void markCancelBreak(int x, int y, int z, long nowMs) {
         this.hasPendingCancelBreak = true;
         this.pendingCancelBreakX = x;
         this.pendingCancelBreakY = y;
         this.pendingCancelBreakZ = z;
-        this.pendingCancelBreakUntilMs = nowMs + 1_000L;
+        this.pendingCancelBreakUntilMs = nowMs + 300L;
     }
 
     public synchronized boolean consumeCancelBreak(int x, int y, int z, long nowMs) {

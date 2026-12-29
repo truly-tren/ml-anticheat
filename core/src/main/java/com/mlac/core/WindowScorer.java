@@ -7,9 +7,9 @@ import java.util.Arrays;
  * Zero-allocation during steady state.
  */
 public final class WindowScorer {
-    private final ScoringConfig config;
-    private final float[] recentProbs;
-    private final float[] sortBuf;
+    private volatile ScoringConfig config;
+    private float[] recentProbs;
+    private float[] sortBuf;
     private int head = 0;
     private int count = 0;
     private float buffer = 0f;
@@ -26,54 +26,55 @@ public final class WindowScorer {
     }
 
     public synchronized ScoreResult update(float windowProb, float pingMs, float serverMspt, long nowMs) {
+        ScoringConfig cfg = this.config;
         lastWindowProb = FeatureSchema.clamp(windowProb, 0f, 1f);
 
         // Server lag grace: decay buffer and never accumulate false violations
-        if (serverMspt > config.maxMsptGrace) {
-            buffer = Math.max(0f, buffer - config.bufferDecayStep);
+        if (serverMspt > cfg.maxMsptGrace) {
+            buffer = Math.max(0f, buffer - cfg.bufferDecayStep);
             return new ScoreResult(lastWindowProb, lastAggScore, buffer, false, false);
         }
 
         // Mild scaling for extreme ping (>= 350ms) on borderline spikes
         float effectiveProb = lastWindowProb;
-        if (pingMs > config.highPingMs) {
-            effectiveProb *= config.highPingScoreScale;
+        if (pingMs > cfg.highPingMs) {
+            effectiveProb *= cfg.highPingScoreScale;
         }
 
         recentProbs[head] = effectiveProb;
         head = (head + 1) % recentProbs.length;
         if (count < recentProbs.length) count++;
 
-        float agg = aggregate();
+        float agg = aggregate(cfg);
         lastAggScore = agg;
 
-        if (agg > config.cheatGrowThreshold) {
-            buffer = Math.min(config.maxBuffer, buffer + (agg - config.cheatGrowThreshold) * config.bufferGrowScale);
-        } else if (agg < config.legitDecayThreshold) {
-            buffer = Math.max(0f, buffer - config.bufferDecayStep);
+        if (agg > cfg.cheatGrowThreshold) {
+            buffer = Math.min(cfg.maxBuffer, buffer + (agg - cfg.cheatGrowThreshold) * cfg.bufferGrowScale);
+        } else if (agg < cfg.legitDecayThreshold) {
+            buffer = Math.max(0f, buffer - cfg.bufferDecayStep);
         }
 
         boolean shouldAlert = count >= Math.min(2, recentProbs.length)
-            && effectiveProb >= config.alertWindowProb
-            && agg >= config.alertAggScore
-            && buffer >= config.alertBufferThreshold
-            && (nowMs - lastAlertMs) >= config.alertCooldownMs;
+            && effectiveProb >= cfg.alertWindowProb
+            && agg >= cfg.alertAggScore
+            && buffer >= cfg.alertBufferThreshold
+            && (nowMs - lastAlertMs) >= cfg.alertCooldownMs;
 
         if (shouldAlert) {
             lastAlertMs = nowMs;
         }
 
-        if (buffer < config.alertBufferThreshold) {
+        if (buffer < cfg.alertBufferThreshold) {
             punishLatched = false;
         }
 
         boolean shouldPunish = !punishLatched
-            && config.isPunishEnabled()
+            && cfg.isPunishEnabled()
             && count >= Math.min(3, recentProbs.length)
-            && pingMs <= config.highPingMs
-            && effectiveProb >= config.alertWindowProb
-            && agg >= config.alertAggScore
-            && buffer >= config.punishBufferThreshold;
+            && pingMs <= cfg.highPingMs
+            && effectiveProb >= cfg.alertWindowProb
+            && agg >= cfg.alertAggScore
+            && buffer >= cfg.punishBufferThreshold;
 
         if (shouldPunish) {
             punishLatched = true;
@@ -82,14 +83,36 @@ public final class WindowScorer {
         return new ScoreResult(lastWindowProb, agg, buffer, shouldAlert, shouldPunish);
     }
 
-    private float aggregate() {
+    public synchronized void setConfig(ScoringConfig newConfig) {
+        if (newConfig == null) return;
+        this.config = newConfig;
+        int newCap = Math.max(1, newConfig.recentWindowCount);
+        if (newCap != recentProbs.length) {
+            float[] resized = new float[newCap];
+            int keep = Math.min(count, newCap);
+            int start = (head - keep + recentProbs.length) % recentProbs.length;
+            for (int i = 0; i < keep; i++) {
+                resized[i] = recentProbs[(start + i) % recentProbs.length];
+            }
+            this.recentProbs = resized;
+            this.sortBuf = new float[newCap];
+            this.count = keep;
+            this.head = keep % newCap;
+        }
+    }
+
+    public ScoringConfig getConfig() {
+        return config;
+    }
+
+    private float aggregate(ScoringConfig cfg) {
         float sum = 0f;
         int suspiciousCount = 0;
         for (int i = 0; i < count; i++) {
             float v = recentProbs[i];
             sum += v;
             sortBuf[i] = v;
-            if (v >= config.suspiciousProb) {
+            if (v >= cfg.suspiciousProb) {
                 suspiciousCount++;
             }
         }
@@ -99,7 +122,7 @@ public final class WindowScorer {
             ? sortBuf[count / 2]
             : 0.5f * (sortBuf[count / 2 - 1] + sortBuf[count / 2]);
 
-        int topCount = Math.max(1, (int) Math.ceil(count * config.topFraction));
+        int topCount = Math.max(1, (int) Math.ceil(count * cfg.topFraction));
         float topSum = 0f;
         for (int i = count - topCount; i < count; i++) {
             topSum += sortBuf[i];
@@ -113,11 +136,11 @@ public final class WindowScorer {
         float spread = spreadSum / count;
         float suspiciousRatio = (float) suspiciousCount / count;
 
-        float base = config.meanWeight * mean + config.medianWeight * median;
-        float score = suspiciousRatio >= config.ratioGate
-            ? base + config.topBoost * (topScore - base)
+        float base = cfg.meanWeight * mean + cfg.medianWeight * median;
+        float score = suspiciousRatio >= cfg.ratioGate
+            ? base + cfg.topBoost * (topScore - base)
             : base;
-        score -= config.spreadPenalty * spread;
+        score -= cfg.spreadPenalty * spread;
         return FeatureSchema.clamp(score, 0f, 1f);
     }
 

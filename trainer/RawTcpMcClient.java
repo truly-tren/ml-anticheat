@@ -18,8 +18,13 @@ import java.util.UUID;
  * Usage:
  *   java RawTcpMcClient <host> <port> <username> <scenario> <durationSeconds> [pingJitterMs]
  * Scenarios:
- *   legit_walk | legit_jitter | legit_flicks | legit_mine |
- *   cheat_snap | cheat_path | cheat_fastbreak | cheat_timer
+ *   Legit: legit_walk | legit_jitter | legit_flicks | legit_mine | legit_pvp_swap |
+ *          legit_jump_sprint | legit_pvp_strafe | legit_kb_arc | legit_scaffold_build |
+ *          legit_eat_slow | legit_high_sens_flicks | legit_low_sens_track | legit_mixed_survival
+ *   Cheat: cheat_snap | cheat_path | cheat_fastbreak | cheat_timer | cheat_fly_hover |
+ *          cheat_nofall | cheat_baritone | cheat_attrswap | cheat_elytra_bob |
+ *          cheat_blink_drop | cheat_killaura_strafe | cheat_noslow_sprint |
+ *          cheat_scaffold_snap | cheat_smooth_aim | cheat_velocity_ignore | cheat_subtle_timer
  */
 public final class RawTcpMcClient {
     private static final int PROTOCOL_VERSION = 779;
@@ -54,16 +59,23 @@ public final class RawTcpMcClient {
     private static final int SB_PLAYER_LOADED = 0x2C;
     private static final int SB_PLAY_PONG = 0x2D;
     private static final int SB_SET_CARRIED_ITEM = 0x36;
+    private static final int SB_USE_ITEM_ON = 0x42;
+    private static final int SB_USE_ITEM = 0x43;
 
+    private static final int CB_ADD_ENTITY_MOTION = 0x02;
     private static final int CB_CHUNK_BATCH_FINISHED = 0x0C;
     private static final int CB_PLAY_DISCONNECT = 0x21;
     private static final int CB_PLAY_KEEP_ALIVE = 0x2E;
+    private static final int CB_LOGIN = 0x33;
     private static final int CB_PLAY_PING = 0x3F;
     private static final int CB_PLAYER_POSITION = 0x4A;
+    private static final int CB_SET_ENTITY_MOTION = 0x68;
 
     private volatile boolean running = true;
     private volatile boolean inPlay = false;
     private volatile boolean hasSpawnPos = false;
+    private volatile int selfEntityId = -1;
+    private volatile int kbPacketsReceived = 0;
     private volatile double x = 0, y = 64, z = 0;
     private volatile float yaw = 0, pitch = 0;
     private int movePacketsSent = 0;
@@ -202,6 +214,15 @@ public final class RawTcpMcClient {
                         writeVarInt(p, SB_PLAY_PONG);
                         writeInt(p, pid);
                         sendPacket(out, writeLock, p.toByteArray());
+                    } else if (id == CB_LOGIN) {
+                        if (buf.length - pos[0] >= 4) {
+                            selfEntityId = readInt(buf, pos);
+                        }
+                    } else if (id == CB_SET_ENTITY_MOTION || id == CB_ADD_ENTITY_MOTION) {
+                        int eid = readVarInt(buf, pos);
+                        if (eid == selfEntityId) {
+                            kbPacketsReceived++;
+                        }
                     } else if (id == CB_CHUNK_BATCH_FINISHED) {
                         ByteArrayOutputStream p = new ByteArrayOutputStream();
                         writeVarInt(p, SB_CHUNK_BATCH_RECEIVED);
@@ -266,6 +287,10 @@ public final class RawTcpMcClient {
         final float sens = 0.15f;
         int tick = 0;
         double heading = 0.0;
+        double baseY = y;
+        double vy = 0.0;
+        int airTick = -1;
+        int strafeDir = 1;
         while (running && System.currentTimeMillis() < deadline) {
             try {
                 long sleepMs = 50L;
@@ -416,6 +441,250 @@ public final class RawTcpMcClient {
                         else if (phase == 1) sendAttack(out, lock, 99999);
                         else if (phase == 3 + rng.nextInt(3)) sendSlot(out, lock, 0);
                     }
+                    case "legit_jump_sprint" -> {
+                        // Vanilla ballistic sprint-jump arcs with realistic GCD look drift
+                        heading += rng.nextGaussian() * 0.04;
+                        dyaw = Math.round(rng.nextGaussian() * 4.5) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 2.0) * sens;
+                        if (airTick < 0) {
+                            step = 0.26 + rng.nextDouble() * 0.03;
+                            if (tick % 16 == 0) {
+                                airTick = 0;
+                                vy = 0.42;
+                                y += vy;
+                                onGround = false;
+                            }
+                        } else {
+                            step = 0.29 + rng.nextDouble() * 0.04;
+                            vy = (vy - 0.08) * 0.98;
+                            y += vy;
+                            airTick++;
+                            if (y <= baseY) {
+                                y = baseY;
+                                vy = 0.0;
+                                airTick = -1;
+                                onGround = true;
+                            } else {
+                                onGround = false;
+                            }
+                        }
+                    }
+                    case "legit_pvp_strafe" -> {
+                        // Realistic human PvP strafing, sprint-resets, attack cadence, and overshoot recovery
+                        if (tick % (10 + rng.nextInt(9)) == 0) strafeDir = -strafeDir;
+                        heading += strafeDir * (0.14 + rng.nextDouble() * 0.06);
+                        step = 0.23 + rng.nextDouble() * 0.06;
+                        dyaw = Math.round((strafeDir * -6.0 + rng.nextGaussian() * 5.0)) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 2.8) * sens;
+                        if (airTick < 0 && tick % 24 == 5) {
+                            airTick = 0;
+                            vy = 0.42;
+                            y += vy;
+                            onGround = false;
+                        } else if (airTick >= 0) {
+                            vy = (vy - 0.08) * 0.98;
+                            y += vy;
+                            airTick++;
+                            if (y <= baseY) {
+                                y = baseY;
+                                vy = 0.0;
+                                airTick = -1;
+                                onGround = true;
+                            } else {
+                                onGround = false;
+                            }
+                        }
+                        if (tick % 11 == 0 || tick % 17 == 3) {
+                            sendAttack(out, lock, 99999);
+                        }
+                    }
+                    case "legit_kb_arc" -> {
+                        // Periodic natural combat knockback arcs (0.36-0.42 lift + drag decay)
+                        heading += rng.nextGaussian() * 0.05;
+                        dyaw = Math.round(rng.nextGaussian() * 4.5) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 2.2) * sens;
+                        if (airTick < 0) {
+                            step = 0.21 + rng.nextDouble() * 0.04;
+                            if (tick % 28 == 10) {
+                                airTick = 0;
+                                vy = 0.36 + rng.nextDouble() * 0.06;
+                                y += vy;
+                                step = 0.38;
+                                onGround = false;
+                            }
+                        } else {
+                            step = Math.max(0.14, 0.38 * Math.pow(0.91, airTick));
+                            vy = (vy - 0.08) * 0.98;
+                            y += vy;
+                            airTick++;
+                            if (y <= baseY) {
+                                y = baseY;
+                                vy = 0.0;
+                                airTick = -1;
+                                onGround = true;
+                            } else {
+                                onGround = false;
+                            }
+                        }
+                    }
+                    case "legit_scaffold_build" -> {
+                        // Slow legitimate sneak-bridging rhythm with block-place snaps
+                        step = 0.08 + rng.nextDouble() * 0.03;
+                        int ph = tick % 14;
+                        if (ph == 0) {
+                            dpitch = Math.round(rng.nextGaussian() * 3.0) * sens;
+                            dyaw = Math.round(rng.nextGaussian() * 4.0) * sens;
+                            sendUseItemOn(out, lock, (int) Math.floor(x), (int) Math.floor(y) - 1, (int) Math.floor(z));
+                        } else {
+                            dyaw = Math.round(rng.nextGaussian() * 2.0) * sens;
+                            dpitch = Math.round(rng.nextGaussian() * 1.5) * sens;
+                        }
+                    }
+                    case "legit_eat_slow" -> {
+                        // Legitimate slowed ground speed while eating/blocking
+                        heading += rng.nextGaussian() * 0.04;
+                        step = 0.07 + rng.nextDouble() * 0.03;
+                        dyaw = Math.round(rng.nextGaussian() * 3.5) * sens;
+                        dpitch = Math.round(rng.nextGaussian() * 1.8) * sens;
+                        if (tick % 40 == 0) {
+                            sendUseItem(out, lock, 0, yaw, pitch);
+                        }
+                    }
+                    case "legit_high_sens_flicks" -> {
+                        // High-sensitivity (150% MC sens) legitimate chaotic mouse flicks & turns
+                        final float hiSens = 0.65f;
+                        heading += rng.nextGaussian() * 0.09;
+                        step = 0.22 + rng.nextDouble() * 0.04;
+                        if (tick % 12 == 0) {
+                            dyaw = ((rng.nextBoolean() ? 1 : -1) * (15 + rng.nextInt(45))) * hiSens;
+                            dpitch = Math.round((rng.nextDouble() - 0.5) * 14.0) * hiSens;
+                        } else {
+                            dyaw = Math.round(rng.nextGaussian() * 4.0) * hiSens;
+                            dpitch = Math.round(rng.nextGaussian() * 2.0) * hiSens;
+                        }
+                    }
+                    case "legit_low_sens_track" -> {
+                        // Ultra-low sensitivity (~12% MC sens) smooth human tracking
+                        final float loSens = 0.03f;
+                        heading += rng.nextGaussian() * 0.03;
+                        step = 0.20 + rng.nextDouble() * 0.04;
+                        dyaw = Math.round(rng.nextGaussian() * 18.0) * loSens;
+                        dpitch = Math.round(rng.nextGaussian() * 8.0) * loSens;
+                    }
+                    case "legit_mixed_survival" -> {
+                        // Cycles through walk, sprint-jump, mine, slot swap, and slow eat.
+                        // Finish any in-progress jump arc before switching away from mode 1 so y never freezes mid-air.
+                        int mode = airTick >= 0 ? 1 : (tick / 60) % 4;
+                        if (mode == 0) {
+                            heading += rng.nextGaussian() * 0.05;
+                            step = 0.20 + rng.nextDouble() * 0.05;
+                            dyaw = Math.round(rng.nextGaussian() * 4.0) * sens;
+                            dpitch = Math.round(rng.nextGaussian() * 2.0) * sens;
+                            if (tick % 30 == 0) sendSlot(out, lock, rng.nextInt(9));
+                        } else if (mode == 1) {
+                            step = 0.25;
+                            if (airTick < 0 && tick % 18 == 0) {
+                                airTick = 0; vy = 0.42; y += vy; onGround = false;
+                            } else if (airTick >= 0) {
+                                vy = (vy - 0.08) * 0.98; y += vy; airTick++;
+                                if (y <= baseY) { y = baseY; vy = 0.0; airTick = -1; onGround = true; } else onGround = false;
+                            }
+                            dyaw = Math.round(rng.nextGaussian() * 5.0) * sens;
+                        } else if (mode == 2) {
+                            step = 0.04;
+                            dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                            int bx = (int) Math.floor(x) + 1;
+                            int by = (int) Math.floor(y);
+                            int bz = (int) Math.floor(z);
+                            if (tick % 20 == 0) sendAction(out, lock, 0, bx, by, bz);
+                            if (tick % 20 == 18) sendAction(out, lock, 3, bx, by, bz);
+                        } else {
+                            step = 0.08;
+                            dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                            if (tick % 40 == 0) sendUseItem(out, lock, 0, yaw, pitch);
+                        }
+                    }
+                    case "cheat_elytra_bob" -> {
+                        // Subtle +/-0.025 sinusoidal hover bobbing while airborne
+                        step = 0.72;
+                        onGround = false;
+                        if (tick < 6) {
+                            y += 1.0;
+                        } else {
+                            y += Math.sin(tick * 0.9) * 0.025;
+                        }
+                        dyaw = Math.round(rng.nextGaussian() * 2.0) * sens;
+                    }
+                    case "cheat_blink_drop" -> {
+                        // Stall packets briefly then emit >6-block vertical/horizontal blink jumps
+                        if (tick % 25 < 4) {
+                            sleepMs = 50L;
+                            step = 0.0;
+                            onGround = false;
+                            if (tick % 25 == 0) y += 3.0;
+                        } else if (tick % 25 == 4) {
+                            step = 6.5;
+                            y = baseY;
+                            onGround = true;
+                        } else {
+                            step = 0.25;
+                        }
+                        dyaw = Math.round(rng.nextGaussian() * 2.0) * sens;
+                    }
+                    case "cheat_killaura_strafe" -> {
+                        // Rhythmic lock-on strafing + attacks every 9 ticks with off-GCD drift
+                        strafeDir = (tick / 12) % 2 == 0 ? 1 : -1;
+                        heading += strafeDir * 0.16;
+                        step = 0.27;
+                        dyaw = strafeDir * 9.317f;
+                        dpitch = 1.473f * (float) Math.sin(tick * 0.4);
+                        if (tick % 9 == 0) {
+                            sendAttack(out, lock, 99999);
+                        }
+                    }
+                    case "cheat_noslow_sprint" -> {
+                        // Full sprint speed while repeatedly sending item-use packets
+                        heading += rng.nextGaussian() * 0.04;
+                        step = 0.28 + rng.nextDouble() * 0.02;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                        if (tick % 12 == 0) {
+                            sendUseItem(out, lock, 0, yaw, pitch);
+                        }
+                    }
+                    case "cheat_scaffold_snap" -> {
+                        // Fast bridging with instant 180-degree snaps and block placements
+                        step = 0.26;
+                        if (tick % 5 == 0) {
+                            dyaw = (tick % 10 == 0) ? 180.0f : -180.0f;
+                            pitch = 78.4f;
+                            sendUseItemOn(out, lock, (int) Math.floor(x), (int) Math.floor(y) - 1, (int) Math.floor(z));
+                        } else {
+                            dyaw = 0f;
+                            dpitch = 0f;
+                        }
+                    }
+                    case "cheat_smooth_aim" -> {
+                        // Smooth sinusoidal off-GCD aimbot lock-on
+                        heading += rng.nextGaussian() * 0.04;
+                        step = 0.24;
+                        dyaw = 6.23f * (float) Math.sin(tick / 3.0);
+                        dpitch = 2.11f * (float) Math.cos(tick / 4.0);
+                        if (tick % 10 == 0) {
+                            sendAttack(out, lock, 99999);
+                        }
+                    }
+                    case "cheat_velocity_ignore" -> {
+                        // Ignores velocity packets and stays pinned on exact ground trajectory
+                        step = 0.02;
+                        onGround = true;
+                        dyaw = Math.round(rng.nextGaussian() * 2.0) * sens;
+                    }
+                    case "cheat_subtle_timer" -> {
+                        // Mild 1.13x timer drift (harder than blatant 1.45x cheat_timer)
+                        sleepMs = 44L;
+                        step = 0.28;
+                        dyaw = Math.round(rng.nextGaussian() * 3.0) * sens;
+                    }
                 }
 
                 x += Math.cos(heading) * step;
@@ -471,6 +740,32 @@ public final class RawTcpMcClient {
         writeVarInt(p, SB_SET_CARRIED_ITEM);
         p.write((slot >> 8) & 0xFF);
         p.write(slot & 0xFF);
+        sendPacket(out, lock, p.toByteArray());
+    }
+
+    private static void sendUseItemOn(DataOutputStream out, Object lock, int bx, int by, int bz) throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        writeVarInt(p, SB_USE_ITEM_ON);
+        writeVarInt(p, 0); // MAIN_HAND
+        long packed = (((long) (bx & 0x3FFFFFF)) << 38) | (((long) (bz & 0x3FFFFFF)) << 12) | ((long) (by & 0xFFF));
+        writeLong(p, packed);
+        writeVarInt(p, 1); // Direction.UP
+        writeFloat(p, 0.5f);
+        writeFloat(p, 1.0f);
+        writeFloat(p, 0.5f);
+        p.write(0); // inside = false
+        p.write(0); // worldBorderHit = false
+        writeVarInt(p, 0); // sequence
+        sendPacket(out, lock, p.toByteArray());
+    }
+
+    private static void sendUseItem(DataOutputStream out, Object lock, int hand, float yRot, float xRot) throws IOException {
+        ByteArrayOutputStream p = new ByteArrayOutputStream();
+        writeVarInt(p, SB_USE_ITEM);
+        writeVarInt(p, hand);
+        writeVarInt(p, 0); // sequence
+        writeFloat(p, yRot);
+        writeFloat(p, xRot);
         sendPacket(out, lock, p.toByteArray());
     }
 
