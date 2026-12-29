@@ -96,6 +96,7 @@ public final class MlAntiCheatFabric implements ModInitializer {
     private static MinecraftServer SERVER;
     private static final Set<UUID> ALERT_SUBSCRIBERS = ConcurrentHashMap.newKeySet();
     private static final Set<UUID> EXEMPT_GAMEMODE_PLAYERS = ConcurrentHashMap.newKeySet();
+    private static final java.util.concurrent.atomic.AtomicLong HEAD_ROT_FAILURES = new java.util.concurrent.atomic.AtomicLong();
 
     public static AsyncAntiCheatEngine getEngine() {
         return ENGINE;
@@ -674,7 +675,11 @@ public final class MlAntiCheatFabric implements ModInitializer {
             buf.writeByte(yHeadRot);
             ClientboundRotateHeadPacket pkt = ClientboundRotateHeadPacket.STREAM_CODEC.decode(buf);
             sp.connection.send(pkt);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            long n = HEAD_ROT_FAILURES.incrementAndGet();
+            if (n == 1L || (n % 1000L) == 0L) {
+                LOGGER.warn("[MLAC] Bait head-rotation packet encode failed ({}x): {}: {}", n, t.getClass().getSimpleName(), t.getMessage());
+            }
         } finally {
             raw.release();
         }
@@ -894,6 +899,10 @@ public final class MlAntiCheatFabric implements ModInitializer {
         AUTO_BAN_CONFIG = FabricConfigLoader.loadOrCreate(dataDir, "autoban.json", AutoBanConfig.class, AutoBanConfig::new, LOGGER);
         AntiEspState reloadedEsp = FabricConfigLoader.loadOrCreate(dataDir, "antiesp.json", AntiEspState.class, AntiEspState::new, LOGGER);
         if (ANTI_ESP != null) {
+            boolean wasEnabled = ANTI_ESP.enabled;
+            if (wasEnabled && !reloadedEsp.enabled) {
+                ANTI_ESP_CONTROLLER.revealAllAndClear(SERVER, ANTI_ESP);
+            }
             ANTI_ESP.enabled = reloadedEsp.enabled;
             ANTI_ESP.minDistance = reloadedEsp.minDistance;
             ANTI_ESP.maxCheckDistance = reloadedEsp.maxCheckDistance;

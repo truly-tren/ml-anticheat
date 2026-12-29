@@ -67,7 +67,11 @@ public final class PlayerTelemetryState {
     // Recording label override ("legit" or "cheat", null = disabled)
     private volatile String recordLabel = null;
     private volatile String recordSessionId = null;
-    private volatile long lastContainerClickNettyMs = -1L;
+    // Bounded FIFO ring preserving Netty-thread click arrival timestamps during single-tick bursts
+    private final Object clickTimeLock = new Object();
+    private final long[] clickTimeRing = new long[16];
+    private int clickTimeHead = 0;
+    private int clickTimeCount = 0;
     // Suppresses ML submission after server-verified velocity launches (Spear Lunge, Wind Burst/Charge, TNT, Crystals)
     private int mlVelocitySuppressTicks = 0;
     private int mlAirborneSuppressCapTicks = 0;
@@ -203,11 +207,30 @@ public final class PlayerTelemetryState {
     public AttributeSwapDetector getAttributeSwapDetector() { return attributeSwapDetector; }
     public ScaffoldDetector getScaffoldDetector() { return scaffoldDetector; }
     public InventoryMacroDetector getInventoryMacroDetector() { return inventoryMacroDetector; }
-    public void recordContainerClickNettyMs(long ms) { this.lastContainerClickNettyMs = ms; }
+    public void recordContainerClickNettyMs(long ms) {
+        synchronized (clickTimeLock) {
+            if (clickTimeCount == clickTimeRing.length) {
+                // Overwrite oldest entry when ring is full (keeps memory strictly bounded)
+                clickTimeRing[clickTimeHead] = ms;
+                clickTimeHead = (clickTimeHead + 1) % clickTimeRing.length;
+            } else {
+                int tail = (clickTimeHead + clickTimeCount) % clickTimeRing.length;
+                clickTimeRing[tail] = ms;
+                clickTimeCount++;
+            }
+        }
+    }
+
     public long consumeContainerClickNettyMs(long fallbackMs) {
-        long v = this.lastContainerClickNettyMs;
-        this.lastContainerClickNettyMs = -1L;
-        return v > 0L ? v : fallbackMs;
+        synchronized (clickTimeLock) {
+            if (clickTimeCount == 0) {
+                return fallbackMs;
+            }
+            long v = clickTimeRing[clickTimeHead];
+            clickTimeHead = (clickTimeHead + 1) % clickTimeRing.length;
+            clickTimeCount--;
+            return v > 0L ? v : fallbackMs;
+        }
     }
     public HoneypotOreTrap getHoneypotTrap() { return honeypotTrap; }
     public HoneypotEspTrap getHoneypotEspTrap() { return honeypotEspTrap; }

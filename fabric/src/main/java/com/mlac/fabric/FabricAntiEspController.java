@@ -96,6 +96,28 @@ final class FabricAntiEspController {
         }
     }
 
+    void revealAllAndClear(MinecraftServer server, AntiEspState antiEsp) {
+        if (antiEsp == null) return;
+        if (server != null) {
+            var players = server.getPlayerList().getPlayers();
+            for (ServerPlayer viewer : players) {
+                for (ServerPlayer target : players) {
+                    if (viewer == target) continue;
+                    if (antiEsp.isHidden(viewer.getUUID(), target.getUUID())) {
+                        antiEsp.update(viewer.getUUID(), target.getUUID(), 0.0, false);
+                        Object te = ((com.mlac.fabric.mixin.ChunkMapAccessor) viewer.level().getChunkSource().chunkMap)
+                            .mlac$getEntityMap().get(target.getId());
+                        if (te instanceof TrackedEntityAccess access) {
+                            access.mlac$updatePlayer(viewer);
+                        }
+                    }
+                }
+            }
+        }
+        antiEsp.clear();
+        grids.clear();
+    }
+
     void clear() {
         grids.clear();
     }

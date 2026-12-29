@@ -104,6 +104,9 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityResurrectEvent;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryAction;
+import org.bukkit.event.inventory.InventoryClickEvent;
 import io.papermc.paper.event.player.PrePlayerAttackEntityEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -133,6 +136,7 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     private int antiEspTickCounter = 0;
     private int evidenceEvictCounter = 0;
     private final java.util.concurrent.atomic.AtomicLong nettyTapFailures = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong HEAD_ROT_FAILURES = new java.util.concurrent.atomic.AtomicLong();
     private final Set<UUID> alertSubscribers = ConcurrentHashMap.newKeySet();
 
     @Override
@@ -565,32 +569,9 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
                     recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.ATTRIBUTE_SWAP, swapAlert, ping, mspt);
                 });
             }
-        } else if (msg instanceof ServerboundContainerClickPacket cc) {
-            boolean quickOrSwap = cc.containerInput() == ContainerInput.QUICK_MOVE
-                || cc.containerInput() == ContainerInput.SWAP;
-            int cid = cc.containerId();
-            int slot = cc.slotNum();
-            int btn = cc.buttonNum();
-            long ccNowMs = PhysicsState.monotonicMs(nowNs);
-            Bukkit.getScheduler().runTask(this, () -> {
-                if (sp.hasDisconnected()) return;
-                double hs = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
-                BlockState below = sp.getBlockStateOn();
-                boolean onIce = below.is(Blocks.ICE) || below.is(Blocks.PACKED_ICE) || below.is(Blocks.BLUE_ICE) || below.is(Blocks.FROSTED_ICE);
-                boolean movingFast = !sp.isInWater() && !sp.isInLava() && !sp.isFallFlying() && !sp.isPassenger()
-                    && sp.hurtTime == 0 && sp.onGround() && !onIce && (sp.isSprinting() || hs >= 0.14);
-                boolean isTotemItem = sp.getOffhandItem().is(Items.TOTEM_OF_UNDYING)
-                    || sp.containerMenu.getCarried().is(Items.TOTEM_OF_UNDYING);
-                float ping = st.getEffectivePingMs(sp.connection.latency());
-                float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
-                String invAlert = st.getInventoryMacroDetector().onContainerClick(
-                    cid, slot, btn, quickOrSwap, movingFast, isTotemItem, ping, mspt, ccNowMs
-                );
-                if (invAlert != null) {
-                    emitPhysicsAlert(sp.getGameProfile().name(), invAlert, ping, mspt);
-                    recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.INVENTORY_MACRO, invAlert, ping, mspt);
-                }
-            });
+        } else if (msg instanceof ServerboundContainerClickPacket) {
+            // Capture true Netty-thread receive time in FIFO order; pre-click item checks run in InventoryClickEvent
+            st.recordContainerClickNettyMs(PhysicsState.monotonicMs(nowNs));
         } else if (msg instanceof ServerboundUseItemOnPacket) {
             st.onBlockPlace();
         } else if (msg instanceof ServerboundUseItemPacket useItem) {
@@ -1007,7 +988,11 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
             buf.writeByte(yHeadRot);
             ClientboundRotateHeadPacket pkt = ClientboundRotateHeadPacket.STREAM_CODEC.decode(buf);
             sp.connection.send(pkt);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            long n = HEAD_ROT_FAILURES.incrementAndGet();
+            if (n == 1L || (n % 1000L) == 0L) {
+                org.bukkit.Bukkit.getLogger().warning("[MLAC] Bait head-rotation packet encode failed (" + n + "x): " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
         } finally {
             raw.release();
         }
@@ -1442,6 +1427,46 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        PlayerTelemetryState st = engine.get(p.getUniqueId());
+        if (st == null) return;
+        ServerPlayer sp = ((CraftPlayer) p).getHandle();
+        int cid = sp.containerMenu.containerId;
+        int rawSlot = event.getRawSlot();
+        ClickType click = event.getClick();
+        InventoryAction action = event.getAction();
+        boolean quickOrSwap = action == InventoryAction.MOVE_TO_OTHER_INVENTORY
+            || click == ClickType.SWAP_OFFHAND
+            || click == ClickType.NUMBER_KEY;
+        int btn = click == ClickType.SWAP_OFFHAND ? 40 : Math.max(0, event.getHotbarButton());
+        double hs = Math.hypot(sp.getDeltaMovement().x, sp.getDeltaMovement().z);
+        BlockState below = sp.getBlockStateOn();
+        boolean onIce = below.is(Blocks.ICE) || below.is(Blocks.PACKED_ICE) || below.is(Blocks.BLUE_ICE) || below.is(Blocks.FROSTED_ICE);
+        boolean movingFast = !sp.isInWater() && !sp.isInLava() && !sp.isFallFlying() && !sp.isPassenger()
+            && sp.hurtTime == 0 && sp.onGround() && !onIce && (sp.isSprinting() || hs >= 0.14);
+        // Exact pre-click totem verification (never fooled by a totem already sitting in offhand)
+        org.bukkit.inventory.ItemStack cur = event.getCurrentItem();
+        org.bukkit.inventory.ItemStack cursor = event.getCursor();
+        org.bukkit.inventory.ItemStack hotbar = (click == ClickType.NUMBER_KEY && event.getHotbarButton() >= 0)
+            ? p.getInventory().getItem(event.getHotbarButton())
+            : null;
+        boolean isTotemItem = (cur != null && cur.getType() == org.bukkit.Material.TOTEM_OF_UNDYING)
+            || (cursor != null && cursor.getType() == org.bukkit.Material.TOTEM_OF_UNDYING)
+            || (hotbar != null && hotbar.getType() == org.bukkit.Material.TOTEM_OF_UNDYING);
+        long clickMs = st.consumeContainerClickNettyMs(PhysicsState.monotonicMs());
+        float ping = st.getEffectivePingMs(sp.connection.latency());
+        float mspt = sp.level().getServer().getCurrentSmoothedTickTime();
+        String invAlert = st.getInventoryMacroDetector().onContainerClick(
+            cid, rawSlot, btn, quickOrSwap, movingFast, isTotemItem, ping, mspt, clickMs
+        );
+        if (invAlert != null) {
+            emitPhysicsAlert(sp.getGameProfile().name(), invAlert, ping, mspt);
+            recordBanSignal(sp.getUUID(), sp.getGameProfile().name(), AutoBanEngine.SignalType.INVENTORY_MACRO, invAlert, ping, mspt);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityExplode(EntityExplodeEvent event) {
         handleWorldExplosion(event.getLocation(), event.blockList());
     }
@@ -1536,6 +1561,10 @@ public final class MlAntiCheatPaper extends JavaPlugin implements Listener {
         this.autoBanConfig = PaperConfigLoader.loadAutoBan(getConfig());
         AntiEspState reloadedEsp = PaperConfigLoader.loadAntiEsp(getConfig());
         if (this.antiEsp != null) {
+            boolean wasEnabled = this.antiEsp.enabled;
+            if (wasEnabled && !reloadedEsp.enabled && this.antiEspController != null) {
+                this.antiEspController.revealAllAndClear(this.antiEsp);
+            }
             this.antiEsp.enabled = reloadedEsp.enabled;
             this.antiEsp.minDistance = reloadedEsp.minDistance;
             this.antiEsp.maxCheckDistance = reloadedEsp.maxCheckDistance;

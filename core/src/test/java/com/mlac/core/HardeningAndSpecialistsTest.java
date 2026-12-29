@@ -312,4 +312,16 @@ class HardeningAndSpecialistsTest {
 
         assertEquals(2, bans.size());
     }
+
+    @Test
+    void containerClickTimestampFifoPreservesOrderAcrossBurst() {
+        PlayerTelemetryState st = new PlayerTelemetryState(UUID.randomUUID(), "BurstTest", new ScoringConfig());
+        st.recordContainerClickNettyMs(1000L);
+        st.recordContainerClickNettyMs(1140L);
+        st.recordContainerClickNettyMs(1295L);
+        assertEquals(1000L, st.consumeContainerClickNettyMs(9999L));
+        assertEquals(1140L, st.consumeContainerClickNettyMs(9999L));
+        assertEquals(1295L, st.consumeContainerClickNettyMs(9999L));
+        assertEquals(9999L, st.consumeContainerClickNettyMs(9999L));
+    }
 }

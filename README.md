@@ -65,7 +65,7 @@ It runs a lightweight 1D-CNN + GRU (`BehaviorConvGRU`) sequence classifier off t
 From the repository root:
 
 ```bash
-# Run core unit tests (87 tests, including ONNX vs PureJava & batch parity, Tier 3 escalation, toggle burst tracker, Scaffold/AutoTotem/ChestStealer, Anti-SeedCracker, hardening regressions, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
+# Run core unit tests (88 tests, including ONNX vs PureJava & batch parity, Tier 3 escalation, toggle burst tracker, Scaffold/AutoTotem/ChestStealer, click-timestamp FIFO, Anti-SeedCracker, hardening regressions, spear NoSlow, cancellation, Velocity, jitter, & queue coalescing)
 ./gradlew :core:test
 
 # Build full Paper shadow JAR (~56 MB, bundles ONNX Runtime) -> paper/build/libs/ml-anticheat-paper-1.9.10.jar
